@@ -1,0 +1,1 @@
+{"backend":"ensemble12","cpu":"8086","kind":"application","long_name":"Kronenreich","name":"g1krone","native_runtime_tested":false,"schema":1,"sources":[{"language":"nasm","path":"kronenreich.nasm"}],"token":"G1KR","view":{"width":400,"height":480}}
