@@ -79,12 +79,27 @@ if offsets:
         errors.append("Feld/Masken laufen über DGROUP-Ende 100h")
 
 # Nur dokumentierte Kernel-Ordinale?
-documented = {149, 169, 184, 211, 212, 316, 324, 336, 346, 355,
-              440, 446, 447, 489}
+documented = {149, 169, 184, 211, 212, 316, 324, 330, 336, 346, 355,
+              359, 366, 440, 446, 447, 489}
 used = {int(n) for n in re.findall(r"KCALL\s+(\d+)", src)}
 undocumented = used - documented
 if undocumented:
     errors.append(f"Nicht dokumentierte KCALL-Ordinale: {sorted(undocumented)}")
+
+# Systemschrift statt Pixel-Schrift: Berkeley-ID und die drei
+# Text-Ordinale muessen vorkommen, die alte Glyphen-Tabelle nicht.
+if "0x0202" not in src:
+    errors.append("Berkeley-Font-ID 0202h fehlt")
+for ordinal in (330, 359, 366):
+    if ordinal not in used:
+        errors.append(f"Text-Ordinal {ordinal} (GrDrawText/GrSetTextColor/"
+                      "GrSetFont) wird nicht benutzt")
+if re.search(r"^glyphs:", src, re.M):
+    errors.append("Alte Pixel-Glyphen-Tabelle noch vorhanden")
+# Teil-Redraw: Dirty-Maske/-Bits und mark_cell muessen existieren.
+for token in ("ST_DIRTY_MASK", "ST_DIRTY", "mark_cell", "DIRTY_CELLS"):
+    if token not in src:
+        errors.append(f"Dirty-Redraw-Baustein {token} fehlt")
 
 if errors:
     print("\n".join(errors))

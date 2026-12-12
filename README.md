@@ -23,7 +23,8 @@ Der Laufzeittest unter Ensemble 1.2 steht noch aus (siehe
 
 ## Vorschau
 
-Simulierte Anzeige (kein GEOS-Screenshot), groß und klein:
+Simulierte Anzeige (kein GEOS-Screenshot; Sprite-Tabellen aus der
+Quelle, Serifenschrift als Berkeley-Näherung), groß und klein:
 
 ![Kronenreich, große Anzeige](preview-640.png)
 
@@ -141,7 +142,7 @@ python3 tools/render_preview.py # Vorschau-Bilder neu erzeugen
 
 Das SDK belegt nur einen Ausschnitt der Kernel-Aufrufe; dieses Spiel
 benutzt ausschließlich dokumentierte Ordinale (149, 169, 184, 211,
-212, 316, 324, 336, 346, 355, 440, 446, 447, 489). Timer-Start,
+212, 316, 324, 330, 336, 346, 355, 359, 366, 440, 446, 447, 489). Timer-Start,
 Eingabeparameter und Ton sind im belegten Ausschnitt nicht enthalten
 und wie bei Uhr und Squad Brücke als abschaltbare Annahmen umgesetzt:
 
@@ -156,3 +157,94 @@ und wie bei Uhr und Squad Brücke als abschaltbare Annahmen umgesetzt:
 
 Erst nach ausgefülltem `TESTBERICHT.md` darf `native_runtime_tested`
 auf `true` gesetzt werden.
+
+## Update 12.12.2026 – Fehlerbehebung und Icon
+
+Erster Test in Johannes' echter GeoWorks-1-Installation: Alle drei Apps
+(Uhr, Squad Brücke, Kronenreich) stürzten ab und zeigten kein eigenes
+Icon. Symptom hier: Fataler Kernel-Fehler „bad handle passed to system“ beim Start.
+
+Ursache: `app_open` rief `reset_game` vor `ObjCallSuperNoLock` auf und zerstörte AX (Nachricht 0A01h wurde zu 0005h) – dazu derselbe Stack-Fehler in den `*_lrect`-Routinen und in `draw_cell_frame` (`add sp,6` statt 4). Gemeinsam behoben in allen drei Apps:
+
+- Eintrittsregister in `app_open` sichern/wiederherstellen, damit
+  `ObjCallSuperNoLock` (489) AX=0A01h und die übrigen Parameter
+  unverändert bekommt (wie in Johannes' laufender Schnecke-App,
+  geoworks-1-snake).
+- Stack-Bilanzen der Zeichenroutinen korrigiert.
+- Pfeiltasten als VC-Codes 90h–93h (statt 1Ch–1Fh), wie Schnecke.
+- GState-Handle (DI) in den Grafik-Wrappern frisch aus dem Zustand
+  laden; Tick-Wiedereintrittsschutz (synchron zugestellte Ticks werden
+  verworfen, wie Schnecke).
+- Eigenes Icon: `icon.txt` (32×20, eigene Grafik) plus
+  Moniker-Liste mit sechs Varianten (64×40/48×30 Farbe+Mono,
+  64×18/48×14 Mono) als zusätzliche Ressourcen – Format wie in
+  Johannes' geoworks-1-snake (`sdk-patch/icon-support.patch` dort).
+  Die nötige SDK-Erweiterung (Icons.pm, Moniker-Liste in Objects.pm,
+  `icon`/`window_hint`/`view.max_width|max_height` in project.json)
+  liegt als `sdk-patch/icon-support.patch` bei; Vorschau:
+  `icon-preview.png`.
+- `window_hint` [7,2] und maximale Fenstergröße 2048×1536 wie Schnecke.
+
+Verifikation hier: Laufzeittest unter DOSBox mit einer Kopie von
+Johannes' deutschem GeoWorks 1.2.8 (SVGA 800×600): Icon erscheint im
+GeoManager, App startet und ist bedienbar. Das ersetzt nicht den
+Retest auf Johannes' System; `native_runtime_tested` bleibt `false`.
+
+Aktuelle Datei: `g1krone.geo`, 12960 Byte, SHA256 `a723ad1e104931296c8fa0f6636d072987b491909ab3bf938d4019493389a354`,
+gebaut mit NASM 3.02, `sdk.pl inspect` ohne Warnungen (11 Ressourcen).
+
+## Update 12.12.2026 (abends) – Systemschrift, weniger Flackern, feinere Grafik
+
+Johannes' Retest am 12.12.2026: Alle drei Apps (Uhr, Squad Brücke,
+Kronenreich) starten und funktionieren auf seinem deutschen
+GeoWorks 1.2.8, die Icons sind da – aber die Grafik war zu grob
+und die Texte sollten die Systemschrift nutzen. Diese Version
+setzt das für Kronenreich um:
+
+- **Systemschrift Berkeley** (Font-ID `0202h`) für alle Texte:
+  HUD (Level/Züge/Punkte/Ziel), Titel, Pause/Hilfe, Sieg,
+  Niederlage und Meldungen. Gezeichnet wird mit `GrSetFont`
+  (Ordinal 366), `GrSetTextColor` (359) und `GrDrawText` (330);
+  die alte eigene 5×7-Pixel-Schrift ist entfernt. Jede Zeile wird
+  in einem DGROUP-Puffer zusammengesetzt (Beschriftung + Zahlen in
+  einem `GrDrawText`, z. B. „Ziel: Rot 3/15“). Die Punktgröße
+  folgt der Fenstergröße (`font_pt`: kleinerer Wert aus Breite/22
+  und Höhe/24, begrenzt auf 9–26 pt, Titel 1,5-fach), damit nichts
+  überläuft. Umlaute gehen: „Züge“, „Grün“, „grüner Rahmen“ –
+  im GEOS-Zeichensatz ist ü = `9Fh` (nicht Latin-1 `FCh`, das
+  ergab im DOSBox-Test ein Komma-Glyphen). `GrDrawText`-y ist die
+  Textoberkante, keine Grundlinie (ebenfalls im Test geprüft).
+- **Weniger Flackern (Teil-Redraws):** Geänderte Zellen werden in
+  einer Dirty-Maske gesammelt (Cursor-/Auswahl-/Tipp-Rahmen,
+  Kaskaden je Spalte bis zur untersten geräumten Zelle, zerstörte
+  Kisten), HUD und Fußzeile nur bei geänderten Werten, der
+  Trefferblitz nur als Fensterrand. Ein voller Aufbau läuft nur
+  noch bei Expose/Resize und Zustandswechseln
+  (Titel/Pause/Sieg/Niederlage).
+- **Feinere Grafik:** Edelsteine als Sprite-Tabellen mit dunkler
+  Kontur, Facette und Glanzlicht je Farbe/Form, Kisten mit
+  Holzmaserung, Kreuzbalken und Nägeln, fünfzackige Sterne,
+  Raketen mit Flamme/Fenster/Spitze, Krone mit Kugeln und
+  Juwelen, dezentes Schachmuster (Schwarz/Dunkelblau) und
+  Goldrahmen mit Eckstiften. Icon unverändert.
+
+Verifikation hier: Host-Tests (15) und statischer Check grün
+(prüft jetzt auch Berkeley-ID, Text-Ordinale und Dirty-Bausteine),
+SDK-Build plus `sdk.pl inspect` ohne Warnungen (11 Ressourcen,
+Icon erhalten). Laufzeittest unter DOSBox mit einer Kopie von
+Johannes' deutschem GeoWorks 1.2.8 (SVGA 800×600, nur lokale
+Referenz): Icon im GeoManager, Spiel startet, Berkeley-Schrift
+sichtbar inkl. „Züge“ mit ü, Tipp (T) und ein Tausch per Maus
+(Züge 20→19, Punkte 0→90, HUD sauber aktualisiert), Pause-Overlay,
+Fenster maximiert und wiederhergestellt. Kleines Fenster =
+Startgröße 400×480; noch kleiner ziehen ließ sich in der
+Testumgebung nicht zuverlässig auslösen. Die Vorschauen
+`preview-320/640.png` sind Simulationen (Sprite-Tabellen aus der
+Quelle gelesen, Serifenschrift als Berkeley-Näherung), keine
+GEOS-Screenshots.
+
+Aktuelle Datei: `g1krone.geo`, 13676 Byte, SHA256
+`f71ee13f754acdedde9b0857c1af332534afeee423bf5a24bac03afed9559ec0`.
+Bitte auf dem echten System retesten (siehe `TESTBERICHT.md`);
+`native_runtime_tested` bleibt bis dahin `false`. Kein
+GitHub-Upload in diesem Schritt.

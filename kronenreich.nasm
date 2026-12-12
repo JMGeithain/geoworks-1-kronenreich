@@ -8,14 +8,21 @@
 ; Nur im SDK dokumentierte Kernel-Ordinale per KCALL:
 ;   149 GeodeGetProcessHandle, 169 ObjMessage, 184 TimerSleep,
 ;   211/212 GrCreateState/GrDestroyState, 316 GrDrawRect,
-;   324 GrDrawEllipse, 336 GrFillRect, 346 GrSetLineColor,
-;   355 GrSetAreaColor, 440 GrGetWinBounds, 446/447 GrBegin/EndUpdate,
+;   324 GrDrawEllipse, 330 GrDrawText, 336 GrFillRect,
+;   346 GrSetLineColor, 355 GrSetAreaColor, 359 GrSetTextColor,
+;   366 GrSetFont, 440 GrGetWinBounds, 446/447 GrBegin/EndUpdate,
 ;   489 ObjCallSuperNoLock.
+; Alle Texte zeichnet die GeoWorks-Systemschrift Berkeley (Font-ID
+; 0202h, GrSetFont/GrSetTextColor/GrDrawText) statt einer eigenen
+; Pixel-Schrift. Die Punktgroesse folgt der Fenstergroesse (font_pt).
+; Neu gezeichnet wird nur, was sich geaendert hat: ST_DIRTY/ST_DIRTY_MASK
+; sammeln geaenderte Zellen, HUD, Fusszeile und Blitzrand; ein voller
+; Aufbau (draw_all) laeuft nur bei Expose/Resize/Zustandswechsel.
 ; Nicht im SDK belegt, als Annahme markiert (siehe README):
 ;   - periodische Selbstnachricht MSG_GAME_TICK per ObjMessage an den
 ;     eigenen Prozess (Handle:0) mit MF_FORCE_QUEUE=4000h (USE_POLL_LOOP)
 ;   - Tastatur-/Mausnachrichten 007Bh/00C3h mit den Parametern spaeterer
-;     PC/GEOS-Versionen (CX=Zeichen bzw. CX/DX=Position, Pfeile 1Ch..1Fh)
+;     PC/GEOS-Versionen (CX=Zeichen bzw. CX/DX=Position, Pfeile 90h..93h)
 ;   - PC-Lautsprecher-Piepton ueber PIT/Port 61h (USE_SPEAKER_BEEP)
 ; Alle Annahmen sind einzeln abschaltbar.
 ;
@@ -32,7 +39,14 @@
 %define USE_SPEAKER_BEEP 1
 %define MSG_GAME_TICK   0x0b02
 %define MF_FORCE_QUEUE  0x4000
-%define GATE_X2         99      ; nur fuer text_signed aus dem Vorgaenger
+%define FONT_BERKELEY   0x0202  ; GeoWorks-Systemschrift Berkeley
+; Dirty-Bits fuer Teil-Redraws (ST_DIRTY)
+%define DIRTY_CELLS     1       ; Zellen aus ST_DIRTY_MASK + Rahmen
+%define DIRTY_HUD       2       ; Kopfzeile/Ziel/Balken
+%define DIRTY_BOTTOM    4       ; Fusszeile/Meldung
+%define DIRTY_FLASH     8       ; Blitzrand loeschen
+%define DIRTY_FULL      16      ; voller Aufbau (draw_all)
+%define DIRTY_BOARD     32      ; alle 64 Zellen + Rahmen
 
 %define COL_BLACK 0
 %define COL_BLUE  1
@@ -46,6 +60,8 @@
 %define COL_LBLUE 9
 %define COL_LGREEN 10
 %define COL_LRED  12
+%define COL_LCYAN 11
+%define COL_LMAGENTA 13
 %define COL_YELLOW 14
 %define COL_WHITE 15
 
@@ -84,18 +100,20 @@
 %define ST_MSG_TTL  0xa1        ; db Ticks bis Meldung verschwindet
 %define ST_FLASH    0xa2        ; db Trefferblitz-Phase
 %define ST_HINT_A   0xa3        ; db Tipp-Zelle A (255 = keiner)
-%define ST_TX       0xa4        ; dw Textcursor x (Bildschirm)
-%define ST_TY       0xa6        ; dw Textcursor y (Bildschirm)
-%define ST_TCOL     0xa8        ; db Textfarbe
-%define ST_TSCALE   0xa9        ; db Textskalierung
-%define ST_TMP1     0xaa        ; db Arbeitsbyte
-%define ST_TMP2     0xab        ; db Arbeitsbyte
-%define ST_TMPW     0xac        ; dw Arbeitswort
-%define ST_TMPW2    0xae        ; dw Arbeitswort
+%define ST_DIRTY_MASK 0xa4      ; 8 Byte Bitmaske geaenderter Zellen
+%define ST_TMP1     0xac        ; db Arbeitsbyte
+%define ST_TMP2     0xad        ; db Arbeitsbyte
+%define ST_DIRTY    0xae        ; db Dirty-Bits (DIRTY_*)
+%define ST_HINT_B   0xaf        ; db Tipp-Zelle B (255 = keiner)
 %define BOARD       0xb0        ; 32 Byte: 64 Zellen als Nibbles
 %define CRATES      0xd0        ; 8 Byte Bitmaske Kisten
 %define STARS       0xd8        ; 8 Byte Bitmaske Sterne
 %define CLEAR       0xe0        ; 8 Byte Bitmaske zu raeumende Zellen
+%define ST_TBUF     0xe0        ; 31 Byte Textpuffer, NUR waehrend des
+                                ; Zeichnens: ueberlagert CLEAR/TRIG und
+                                ; die Logik-Scratchbytes F0h..FEh, die
+                                ; dann alle transient sind (Tipp-Zelle B
+                                ; liegt deshalb in ST_HINT_B)
 %define TRIG        0xe8        ; 8 Byte Bitmaske ausgeloeste Spezialsteine
 %define ST_SWAP_A   0xf0        ; db Tauschzelle A
 %define ST_SWAP_B   0xf1        ; db Tauschzelle B
@@ -126,16 +144,35 @@ G1_METHOD MSG_GAME_TICK, game_tick
 app_open:
  push es
  pop ds
+ ; Eintrittsregister sichern: ObjCallSuperNoLock braucht AX=0A01h
+ ; (Nachricht) und die uebrigen Parameter unveraendert, wie in
+ ; Johannes' laufender Schnecke-App. reset_game zerstoert AX.
+ push ax
+ push cx
+ push dx
+ push bp
+ push si
+ push di
  cmp byte [ST_MAGIC],0xa5
  je .ready
  mov byte [ST_MAGIC],0xa5
  mov word [ST_WIN],0
  mov byte [ST_POLL],0
- mov word [ST_W],480
- mov word [ST_H],540
+ mov word [ST_W],400
+ mov word [ST_H],480
  mov word [ST_RNG],0x2a6d
+ mov byte [ST_DIRTY],DIRTY_FULL
+ mov byte [ST_HINT_B],255
+ mov si,ST_DIRTY_MASK
+ call mask_clear
  call reset_game
 .ready:
+ pop di
+ pop si
+ pop bp
+ pop dx
+ pop cx
+ pop ax
  mov di,PROCESS_CLASS
  KCALL 489                       ; ObjCallSuperNoLock
  retf
@@ -160,6 +197,7 @@ view_closed:
 
 view_exposed:
  mov [ST_WIN],cx                 ; CX = Fensterhandle
+ or byte [ST_DIRTY],DIRTY_FULL   ; Expose/Resize: voller Aufbau
  mov di,cx
  KCALL 211                       ; GrCreateState -> DI
  mov [ST_GSTATE],di
@@ -181,29 +219,53 @@ view_exposed:
 ; Das SDK belegt keinen Timer-Start. Ersatz: Selbstnachricht an den eigenen
 ; Prozess, dazwischen TimerSleep. Siehe README, Abschnitt Annahmen.
 game_tick:
- cmp byte [ST_POLL],0
- je .done
+ cmp byte [ST_POLL],1            ; 0=aus, 2=Tick laeuft schon (synchron
+ jne .done                       ; zugestellt, wie Schnecke-App abfangen)
  cmp word [ST_WIN],0
- je .done
+ je .stop
+ mov byte [ST_POLL],2
+ ; Nur Geaendertes neu zeichnen: Meldungsende betrifft Fusszeile
+ ; (und ggf. den Tipp-Rahmen), Blitzende nur den Fensterrand.
  cmp byte [ST_MSG_TTL],0
  je .flash
  dec byte [ST_MSG_TTL]
- jnz .flash
+ jnz .sleep
+ cmp byte [ST_MSG],3
+ jne .msg_off
+ mov al,[ST_HINT_A]              ; Tipp-Rahmen-Zellen loeschen
+ cmp al,255
+ je .hint_b
+ call mark_cell
+.hint_b:
+ mov al,[ST_HINT_B]
+ cmp al,255
+ je .msg_off
+ call mark_cell
+.msg_off:
  mov byte [ST_MSG],0
+ or byte [ST_DIRTY],DIRTY_BOTTOM
+ jmp .redraw
 .flash:
  cmp byte [ST_FLASH],0
- je .redraw
+ je .sleep
  dec byte [ST_FLASH]
+ jnz .sleep                      ; Blitz bleibt stehen, kein Redraw
+ or byte [ST_DIRTY],DIRTY_FLASH  ; nur Rand loeschen
 .redraw:
  call redraw_window
+.sleep:
  mov ax,4                        ; ca. 15 Ticks/s bei 60 Ticks/s (Annahme)
  KCALL 184                       ; TimerSleep
- cmp byte [ST_POLL],0
- je .done
+ cmp byte [ST_POLL],2            ; waehrend Sleep geschlossen?
+ jne .done
+ mov byte [ST_POLL],1
  cmp word [ST_WIN],0
- je .done
+ je .stop
  call queue_tick
 .done:
+ retf
+.stop:
+ mov byte [ST_POLL],0
  retf
 
 queue_tick:
@@ -217,13 +279,106 @@ queue_tick:
  KCALL 169                       ; ObjMessage
  ret
 
+; mark_cell: AL = Index als geaendert vormerken. Erhaelt alle Register.
+mark_cell:
+ push ax
+ push bx
+ push si
+ mov si,ST_DIRTY_MASK
+ mov bl,1
+ call bit_set
+ or byte [ST_DIRTY],DIRTY_CELLS
+ pop si
+ pop bx
+ pop ax
+ ret
+
+; Fensterbounds holen und ST_W/ST_H pflegen. Rueckgabe AL=1 bei
+; Groessenaenderung (dann ist ein voller Aufbau faellig).
+update_bounds:
+ mov di,[ST_GSTATE]
+ KCALL 440                       ; GrGetWinBounds -> AX,BX,CX,DX
+ sub cx,ax
+ sub dx,bx
+ cmp cx,200
+ jb .fallback_w
+ cmp cx,2048
+ ja .fallback_w
+ jmp .width_ok
+.fallback_w:
+ mov cx,480
+.width_ok:
+ cmp dx,240
+ jb .fallback_h
+ cmp dx,2048
+ ja .fallback_h
+ jmp .height_ok
+.fallback_h:
+ mov dx,540
+.height_ok:
+ xor al,al
+ cmp cx,[ST_W]
+ je .same_w
+ mov al,1
+.same_w:
+ cmp dx,[ST_H]
+ je .same_h
+ mov al,1
+.same_h:
+ mov [ST_W],cx
+ mov [ST_H],dx
+ ret
+
+; Teil-Redraw: nur vorgemerkte Bereiche. Voller Aufbau nur bei
+; DIRTY_FULL, Groessenaenderung oder wenn Zellen unter einem
+; Overlay (Titel/Pause/Sieg/Niederlage) geaendert wurden.
 redraw_window:
  cmp word [ST_WIN],0
  je .done
+ cmp byte [ST_DIRTY],0
+ je .done                        ; nichts geaendert: kein Flackern
  mov di,[ST_WIN]
  KCALL 211
  mov [ST_GSTATE],di
- call draw_all
+ call update_bounds
+ test al,al
+ jnz .full
+ test byte [ST_DIRTY],DIRTY_FULL
+ jnz .full
+ cmp byte [ST_STATE],GS_PLAY
+ je .partial
+ test byte [ST_DIRTY],DIRTY_CELLS|DIRTY_BOARD
+ jnz .full
+.partial:
+ test byte [ST_DIRTY],DIRTY_BOARD
+ jz .cells
+ call draw_board                 ; alle Zellen + Rahmen
+ jmp .hud
+.cells:
+ test byte [ST_DIRTY],DIRTY_CELLS
+ jz .hud
+ call draw_dirty_cells           ; nur geaenderte Zellen
+ call draw_frames
+.hud:
+ test byte [ST_DIRTY],DIRTY_HUD
+ jz .bottom
+ call draw_hud
+.bottom:
+ test byte [ST_DIRTY],DIRTY_BOTTOM
+ jz .flash
+ call draw_bottom
+.flash:
+ test byte [ST_DIRTY],DIRTY_FLASH
+ jz .clear
+ call draw_flash_border
+.clear:
+ mov byte [ST_DIRTY],0
+ mov si,ST_DIRTY_MASK
+ call mask_clear
+ jmp .destroy
+.full:
+ call draw_all                   ; raeumt Dirty-Zustand selbst
+.destroy:
  mov di,[ST_GSTATE]
  KCALL 212
 .done:
@@ -440,6 +595,7 @@ reset_game:
  mov word [ST_SCORE],0
  call setup_level
  mov byte [ST_STATE],GS_TITLE
+ or byte [ST_DIRTY],DIRTY_FULL
  ret
 
 ; Level aus der Tabelle einrichten und Feld erzeugen (ohne Start-Treffer,
@@ -477,6 +633,8 @@ setup_level:
  mov byte [ST_MSG_TTL],0
  mov byte [ST_FLASH],0
  mov byte [ST_HINT_A],255
+ mov byte [ST_HINT_B],255
+ or byte [ST_DIRTY],DIRTY_FULL   ; neues Feld: voller Aufbau
  mov si,CRATES
  call mask_clear
  mov si,STARS
@@ -576,6 +734,7 @@ place_mask:
  ret
 
 start_play:
+ or byte [ST_DIRTY],DIRTY_FULL   ; Zustandswechsel: voller Aufbau
  cmp byte [ST_STATE],GS_WIN
  je .next
  cmp byte [ST_STATE],GS_PAUSE
@@ -1045,6 +1204,7 @@ find_move:
 ; shuffle_board: normale Steine per Zufallstausch mischen, bis kein
 ; Start-Treffer vorliegt und ein Zug moeglich ist (max. 100 Versuche).
 shuffle_board:
+ or byte [ST_DIRTY],DIRTY_BOARD  ; gemischt: alle Zellen neu
  push bp
  mov bp,sp
  xor ax,ax
@@ -1323,6 +1483,8 @@ apply_clear:
  mov si,CRATES
  xor bl,bl
  call bit_set
+ mov ax,[bp-2]
+ call mark_cell                  ; Kiste weg: Zelle neu zeichnen
  add word [ST_SCORE],50
  cmp byte [ST_GOAL_TYPE],1
  jne .crate_next
@@ -1373,6 +1535,51 @@ apply_clear:
 .gem_next:
  inc word [bp-2]
  jmp .gem_loop
+ ; Geaenderte Zellen vormerken: je Spalte von oben bis zur
+ ; untersten geraeumten Zelle (Schwerkraft/Nachschub). Kaskaden
+ ; sammeln ihre Zellen so in ST_DIRTY_MASK, der Rest des Bretts
+ ; bleibt stehen.
+ mov word [bp-2],0               ; x
+.mark_x:
+ cmp word [bp-2],8
+ jae .gravity
+ mov word [bp-6],0xffff          ; unterste geraeumte Zeile
+ mov word [bp-4],0               ; y
+.mark_y:
+ cmp word [bp-4],8
+ jae .mark_col
+ mov ax,[bp-4]
+ shl ax,1
+ shl ax,1
+ shl ax,1
+ add ax,[bp-2]
+ mov si,CLEAR
+ call bit_test
+ test al,al
+ jz .mark_y_next
+ mov ax,[bp-4]
+ mov [bp-6],ax
+.mark_y_next:
+ inc word [bp-4]
+ jmp .mark_y
+.mark_col:
+ cmp word [bp-6],0xffff
+ je .mark_x_next
+ mov word [bp-4],0
+.mark_cell_loop:
+ mov ax,[bp-4]
+ cmp ax,[bp-6]
+ ja .mark_x_next
+ shl ax,1
+ shl ax,1
+ shl ax,1
+ add ax,[bp-2]
+ call mark_cell
+ inc word [bp-4]
+ jmp .mark_cell_loop
+.mark_x_next:
+ inc word [bp-2]
+ jmp .mark_x
 .gravity:
  mov word [bp-2],0               ; x
 .col_loop:
@@ -1594,6 +1801,7 @@ resolve:
 
 after_move:
  mov byte [ST_SELECTED],255
+ or byte [ST_DIRTY],DIRTY_HUD    ; Zuege/Punkte/Ziel haben sich geaendert
  mov al,[ST_GOAL_PROG]
  cmp al,[ST_GOAL_TGT]
  jae .win
@@ -1605,15 +1813,18 @@ after_move:
  call shuffle_board
  mov byte [ST_MSG],1
  mov byte [ST_MSG_TTL],45
+ or byte [ST_DIRTY],DIRTY_BOTTOM
  call beep_good
 .done:
  ret
 .win:
  mov byte [ST_STATE],GS_WIN
+ or byte [ST_DIRTY],DIRTY_FULL
  call beep_good
  ret
 .over:
  mov byte [ST_STATE],GS_OVER
+ or byte [ST_DIRTY],DIRTY_FULL
  call beep_bad
  ret
 
@@ -1624,6 +1835,10 @@ try_swap:
  xor ax,ax
  push ax                         ; [bp-2] Wert A
  push ax                         ; [bp-4] Wert B
+ mov al,[ST_SWAP_A]              ; Auswahlrahmen dort loeschen
+ call mark_cell
+ mov al,[ST_SWAP_B]
+ call mark_cell
  mov al,[ST_SWAP_A]
  call is_crate
  test al,al
@@ -1655,11 +1870,13 @@ try_swap:
  jmp .invalid
 .valid:
  dec byte [ST_MOVES]
+ or byte [ST_DIRTY],DIRTY_HUD
  call resolve
  call after_move
  jmp .done
 .rocket:
  dec byte [ST_MOVES]
+ or byte [ST_DIRTY],DIRTY_HUD
  call swap_values
  mov si,CLEAR
  call mask_clear
@@ -1679,6 +1896,7 @@ try_swap:
  jmp .done
 .crown:
  dec byte [ST_MOVES]
+ or byte [ST_DIRTY],DIRTY_HUD
  mov si,CLEAR
  call mask_clear
  mov al,[ST_SWAP_A]
@@ -1743,6 +1961,7 @@ try_swap:
  mov byte [ST_SELECTED],255
  mov byte [ST_MSG],2
  mov byte [ST_MSG_TTL],30
+ or byte [ST_DIRTY],DIRTY_BOTTOM
  call beep_bad
 .done:
  add sp,4
@@ -1752,6 +1971,16 @@ try_swap:
 ; select_cell: AL = angeklickte/Cursor-Zelle auswaehlen oder tauschen.
 select_cell:
  mov [ST_TMP1],al
+ push ax
+ mov al,[ST_CURSOR]              ; alter Cursorrahmen weg
+ call mark_cell
+ cmp byte [ST_SELECTED],255
+ je .marked
+ mov al,[ST_SELECTED]            ; alter Auswahlrahmen weg
+ call mark_cell
+.marked:
+ pop ax
+ call mark_cell                  ; Zielzelle (Rahmen neu)
  cmp byte [ST_SELECTED],255
  je .select
  cmp al,[ST_SELECTED]
@@ -1800,6 +2029,7 @@ select_cell:
 .crate:
  mov byte [ST_MSG],2
  mov byte [ST_MSG_TTL],30
+ or byte [ST_DIRTY],DIRTY_BOTTOM
  call beep_bad
  ret
 .deselect:
@@ -1812,13 +2042,13 @@ kbd_char:
  test dl,0x80
  jnz .done
  mov al,cl
- cmp al,0x1c
+ cmp al,0x93                     ; VC_LEFT (wie Schnecke-App)
  je .left
- cmp al,0x1d
+ cmp al,0x92                     ; VC_RIGHT
  je .right
- cmp al,0x1e
+ cmp al,0x90                     ; VC_UP
  je .up
- cmp al,0x1f
+ cmp al,0x91                     ; VC_DOWN
  je .down
  cmp al,'a'
  jb .upper
@@ -1858,7 +2088,9 @@ kbd_char:
  jne .done
  mov al,[ST_CURSOR]
  and al,7
- jz .redraw
+ jz .done                        ; am Rand: nichts aendert sich
+ mov al,[ST_CURSOR]
+ call mark_cell
  dec byte [ST_CURSOR]
  jmp .redraw
 .right:
@@ -1867,21 +2099,27 @@ kbd_char:
  mov al,[ST_CURSOR]
  and al,7
  cmp al,7
- jae .redraw
+ jae .done
+ mov al,[ST_CURSOR]
+ call mark_cell
  inc byte [ST_CURSOR]
  jmp .redraw
 .up:
  cmp byte [ST_STATE],GS_PLAY
  jne .done
  cmp byte [ST_CURSOR],8
- jb .redraw
+ jb .done
+ mov al,[ST_CURSOR]
+ call mark_cell
  sub byte [ST_CURSOR],8
  jmp .redraw
 .down:
  cmp byte [ST_STATE],GS_PLAY
  jne .done
  cmp byte [ST_CURSOR],56
- jae .redraw
+ jae .done
+ mov al,[ST_CURSOR]
+ call mark_cell
  add byte [ST_CURSOR],8
  jmp .redraw
 .action:
@@ -1899,9 +2137,11 @@ kbd_char:
  cmp byte [ST_STATE],GS_PAUSE
  jne .done
  mov byte [ST_STATE],GS_PLAY
+ or byte [ST_DIRTY],DIRTY_FULL   ; Overlay weg: Brett darunter neu
  jmp .redraw
 .pause_on:
  mov byte [ST_STATE],GS_PAUSE
+ or byte [ST_DIRTY],DIRTY_FULL
  jmp .redraw
 .restart:
  cmp byte [ST_STATE],GS_TITLE
@@ -1915,14 +2155,39 @@ kbd_char:
 .hint:
  cmp byte [ST_STATE],GS_PLAY
  jne .done
+ cmp byte [ST_MSG],3             ; alten Tipp-Rahmen loeschen
+ jne .hint_find
+ mov al,[ST_HINT_A]
+ cmp al,255
+ je .hint_old_b
+ call mark_cell
+.hint_old_b:
+ mov al,[ST_HINT_B]
+ cmp al,255
+ je .hint_find
+ call mark_cell
+.hint_find:
+ mov al,[ST_CURSOR]
+ call mark_cell
+ cmp byte [ST_SELECTED],255
+ je .hint_search
+ mov al,[ST_SELECTED]
+ call mark_cell
+.hint_search:
  call find_move
  cmp byte [ST_HINT_A],255
  je .redraw
+ mov al,[ST_SWAP_B]
+ mov [ST_HINT_B],al              ; B ueberlebt Textpuffer (s. ST_TBUF)
  mov al,[ST_HINT_A]
  mov [ST_CURSOR],al
  mov [ST_SELECTED],al
+ call mark_cell
+ mov al,[ST_HINT_B]
+ call mark_cell
  mov byte [ST_MSG],3
  mov byte [ST_MSG_TTL],60
+ or byte [ST_DIRTY],DIRTY_BOTTOM
 .redraw:
  call redraw_window
 .done:
@@ -1976,6 +2241,10 @@ start_select:
  xor bh,bh
  mov bl,[ST_TMP1]
  add ax,bx
+ push ax
+ mov al,[ST_CURSOR]
+ call mark_cell                  ; alter Cursorrahmen weg
+ pop ax
  mov [ST_CURSOR],al
  call select_cell
 .click_done:
@@ -1993,6 +2262,7 @@ set_color:                        ; AL = Palettenindex (Flaeche)
  push bp
  push di
  xor ah,ah
+ mov di,[ST_GSTATE]        ; GState-Handle frisch laden
  KCALL 355                       ; GrSetAreaColor
  pop di
  pop bp
@@ -2012,6 +2282,7 @@ set_line_color:                   ; AL = Palettenindex (Linie)
  push bp
  push di
  xor ah,ah
+ mov di,[ST_GSTATE]        ; GState-Handle frisch laden
  KCALL 346                       ; GrSetLineColor
  pop di
  pop bp
@@ -2028,6 +2299,7 @@ fill_rect:                        ; AX=x BX=y CX=Breite DX=Hoehe (Bildschirm)
  push di
  add cx,ax
  add dx,bx
+ mov di,[ST_GSTATE]        ; GState-Handle frisch laden
  KCALL 336                       ; GrFillRect
  pop di
  pop si
@@ -2040,6 +2312,7 @@ draw_frame:                       ; AX=x BX=y CX=Breite DX=Hoehe (Bildschirm)
  push di
  add cx,ax
  add dx,bx
+ mov di,[ST_GSTATE]        ; GState-Handle frisch laden
  KCALL 316                       ; GrDrawRect
  pop di
  pop si
@@ -2052,6 +2325,7 @@ draw_ellipse:                     ; AX=x BX=y CX=Breite DX=Hoehe (Bildschirm)
  push di
  add cx,ax
  add dx,bx
+ mov di,[ST_GSTATE]        ; GState-Handle frisch laden
  KCALL 324                       ; GrDrawEllipse
  pop di
  pop si
@@ -2112,7 +2386,7 @@ fill_lrect:
  mov cx,[bp-10]
  mov dx,[bp-12]
  call fill_rect
- add sp,14
+ add sp,12               ; 7 Lokale, x schon per pop entfernt
  pop bp
  ret
 
@@ -2148,7 +2422,7 @@ frame_lrect:
  mov cx,[bp-10]
  mov dx,[bp-12]
  call draw_frame
- add sp,14
+ add sp,12               ; 7 Lokale, x schon per pop entfernt
  pop bp
  ret
 
@@ -2184,167 +2458,96 @@ ellipse_lrect:
  mov cx,[bp-10]
  mov dx,[bp-12]
  call draw_ellipse
- add sp,14
+ add sp,12               ; 7 Lokale, x schon per pop entfernt
  pop bp
  ret
 
-; Text an logischer Position setzen: AX=x BX=y (logisch)
-text_pos:
+; ------------------------------------------------- Systemschrift Berkeley
+; Alle Texte laufen ueber einen Puffer im DGROUP (ST_TBUF, s. dort),
+; damit eine Zeile aus Beschriftung und Zahlen in einem GrDrawText
+; mit echter proportionaler Schrift gesetzt wird. DS zeigt ohnehin
+; aufs DGROUP, der Puffer braucht also keinen Segmentwechsel.
+; Umlaute im GEOS-Zeichensatz (MacRoman-artig): ue=9Fh, ae=8Ah,
+; oe=9Ah, UE=86h, sz=0A7h - nicht Latin-1! Im DOSBox-Test geprueft
+; (0FCh ergab dort ein Komma-Glyphen).
+
+; Punktgroesse aus der Fenstergroesse: Breite und Hoehe begrenzen
+; sie, damit HUD- und Fusszeile nie ueberlaufen. Rueckgabe AX.
+font_pt:
  push bx
- call map_x
- mov [ST_TX],ax
- pop ax
- call map_y
- mov [ST_TY],ax
- ret
-
-; Ein Zeichen an ST_TX/ST_TY, Farbe ST_TCOL, Skalierung ST_TSCALE.
-text_char:                        ; AL = Zeichen (Grossbuchstaben/Ziffern)
- push bp
- mov bp,sp
- push ax                         ; [bp-2] Zeichen / Glyphenindex
- xor ax,ax
- push ax                     ; [bp-4] Zeile
- xor ax,ax
- push ax                     ; [bp-6] Spalte
- push si
- mov al,[bp-2]
- cmp al,'A'
- jb .not_alpha
- cmp al,'Z'
- ja .not_alpha
- sub al,'A'
- jmp .index
-.not_alpha:
- cmp al,'0'
- jb .punct
- cmp al,'9'
- ja .punct
- sub al,'0'
- add al,26
- jmp .index
-.punct:
- cmp al,':'
- je .i37
- cmp al,'.'
- je .i38
- cmp al,'-'
- je .i39
- cmp al,'/'
- je .i40
- cmp al,'+'
- je .i41
- cmp al,'!'
- je .i42
- cmp al,'('
- je .i43
- cmp al,')'
- je .i44
- cmp al,'<'
- je .i45
- cmp al,'>'
- je .i46
- cmp al,'='
- je .i47
- mov al,36                       ; Leerzeichen / unbekannt
- jmp .index
-.i37: mov al,37
- jmp .index
-.i38: mov al,38
- jmp .index
-.i39: mov al,39
- jmp .index
-.i40: mov al,40
- jmp .index
-.i41: mov al,41
- jmp .index
-.i42: mov al,42
- jmp .index
-.i43: mov al,43
- jmp .index
-.i44: mov al,44
- jmp .index
-.i45: mov al,45
- jmp .index
-.i46: mov al,46
- jmp .index
-.i47: mov al,47
-.index:
- mov [bp-2],al
- mov al,[ST_TCOL]
- call set_color
-.row:
- mov word [bp-6],0
-.column:
- xor ah,ah
- mov al,[bp-2]
- mov si,ax
- shl si,1
- shl si,1
- shl si,1
- sub si,ax                       ; Index*7
- add si,[bp-4]
- mov al,[cs:glyphs+si]
- mov cx,[bp-6]
- mov ah,16
- shr ah,cl
- test al,ah
- jz .skip
- xor ah,ah
- mov al,[ST_TSCALE]
- mul word [bp-6]
- add ax,[ST_TX]
+ push dx
+ mov ax,[ST_W]
+ xor dx,dx
+ mov bx,22
+ div bx                          ; AX = W/22
  push ax
- xor ah,ah
- mov al,[ST_TSCALE]
- mul word [bp-4]
- mov bx,ax
- add bx,[ST_TY]
- pop ax
- xor ch,ch
- mov cl,[ST_TSCALE]
- xor dh,dh
- mov dl,[ST_TSCALE]
- call fill_rect
-.skip:
- inc word [bp-6]
- cmp word [bp-6],5
- jb .column
- inc word [bp-4]
- cmp word [bp-4],7
- jb .row
- xor ah,ah
- mov al,[ST_TSCALE]
- mov cx,6
- mul cx
- add [ST_TX],ax
- pop si
- add sp,6
- pop bp
+ mov ax,[ST_H]
+ xor dx,dx
+ mov bx,24
+ div bx                          ; AX = H/24
+ pop bx
+ cmp ax,bx
+ jbe .clamp
+ mov ax,bx                       ; kleinerer Wert gewinnt
+.clamp:
+ cmp ax,9
+ jae .lo_ok
+ mov ax,9
+.lo_ok:
+ cmp ax,26
+ jbe .done
+ mov ax,26
+.done:
+ pop dx
+ pop bx
  ret
 
-text_str:                         ; SI = ASCIIZ-Text im Codesegment
+tbuf_reset:
+ mov byte [ST_TBUF],0
+ ret
+
+; Zeichen AL an den Puffer haengen (max. 30 Zeichen + NUL).
+; Erhaelt alle Register ausser AX.
+tbuf_char:
+ push bx
+ push si
+ mov bx,ST_TBUF
+.scan:
+ cmp byte [bx],0
+ je .store
+ inc bx
+ jmp .scan
+.store:
+ cmp bx,ST_TBUF+30
+ jae .done                       ; Puffer voll: Zeichen verwerfen
+ mov [bx],al
+ mov byte [bx+1],0
+.done:
+ pop si
+ pop bx
+ ret
+
+; ASCIIZ-Text SI (Codesegment) an den Puffer haengen. Erhaelt SI.
+tbuf_str:
  push si
 .loop:
  mov al,[cs:si]
  test al,al
  jz .done
  inc si
- push si
- call text_char
- pop si
+ call tbuf_char
  jmp .loop
 .done:
  pop si
  ret
 
-; Zahl ohne fuehrende Nullen: AX = 0..9999
-text_num:
+; Zahl AX (0..9999, ohne fuehrende Nullen) an den Puffer haengen.
+tbuf_num:
  push bp
  mov bp,sp
- push ax                     ; [bp-2] Rest
+ push ax                         ; [bp-2] Rest
  xor ax,ax
- push ax                     ; [bp-4] schon Ziffer gedruckt
+ push ax                         ; [bp-4] schon Ziffer gedruckt
  mov bx,1000
  call .digit
  mov bx,100
@@ -2353,11 +2556,12 @@ text_num:
  call .digit
  mov ax,[bp-2]
  add al,'0'
- call text_char
+ call tbuf_char
  add sp,4
  pop bp
  ret
 .digit:                           ; BX = Stelle
+ push bx
  mov ax,[bp-2]
  xor dx,dx
  div bx                          ; AX = Ziffer, DX = Rest
@@ -2369,40 +2573,128 @@ text_num:
 .print:
  mov word [bp-4],1
  add al,'0'
- call text_char
+ call tbuf_char
 .skip:
+ pop bx
  ret
 
-; Vorzeichenbehaftetes Byte: AL = -128..127, GATE_X2 zeigt X2
-text_signed:
- cmp al,GATE_X2
- je .x2
- cmp al,0
- jge .plus
- push ax
- mov al,'-'
- call text_char
- pop ax
- neg al
+; Puffertext zeichnen: AX=x, BX=y (Bildschirm, y = Textoberkante),
+; CL=Farbe, DL=Punktgroesse (0 = font_pt). Erhaelt alle Register.
+draw_text_screen:
+ push bp
+ mov bp,sp
+ push ax                         ; [bp-2] x
+ push bx                         ; [bp-4] y
+ push cx                         ; [bp-6] Farbe
+ push dx                         ; [bp-8] Punktgroesse
+ cmp byte [bp-8],0
+ jne .pt_ok
+ call font_pt
+ mov [bp-8],ax
+.pt_ok:
+ mov al,[bp-6]                   ; Textfarbe setzen
  xor ah,ah
- call text_num
- ret
-.plus:
- push ax
- mov al,'+'
- call text_char
- pop ax
- xor ah,ah
- call text_num
- ret
-.x2:
- mov si,str_x2
- call text_str
+ mov di,[ST_GSTATE]              ; GState-Handle frisch laden
+ KCALL 359                       ; GrSetTextColor
+ mov cx,FONT_BERKELEY            ; Berkeley, Font-ID 0202h
+ mov dx,[bp-8]                   ; ganze Punktgroesse
+ xor ax,ax                       ; AH = Bruchteil 0
+ mov di,[ST_GSTATE]
+ KCALL 366                       ; GrSetFont
+ mov ax,[bp-2]
+ mov bx,[bp-4]
+ mov si,ST_TBUF                  ; DS:SI = Puffer im DGROUP
+ xor cx,cx                       ; CX=0: NUL-terminiert
+ mov di,[ST_GSTATE]
+ KCALL 330                       ; GrDrawText
+ add sp,8
+ pop bp
  ret
 
-; -------------------------------------------------------------------- Sprites
-; Soldat: AX=Mitte x, BX=oben y (logisch), ST_TMP1=Helmfarbe,
-; ST_TMP2=Beinfarbe. Eigene einfache 2D-Zeichnung.
+; Puffertext an logischer Position: AX=x, BX=y (Textoberkante),
+; CL=Farbe, DL=Punktgroesse (0 = font_pt). Erhaelt alle Register.
+draw_text:
+ push bp
+ mov bp,sp
+ push ax                         ; [bp-2] x logisch
+ push bx                         ; [bp-4] y logisch
+ push cx                         ; [bp-6] Farbe
+ push dx                         ; [bp-8] Punktgroesse
+ mov ax,[bp-2]
+ call map_x
+ push ax                         ; [bp-10] x Bildschirm
+ mov ax,[bp-4]
+ call map_y
+ mov bx,ax
+ pop ax
+ mov cx,[bp-6]
+ mov dx,[bp-8]
+ call draw_text_screen
+ add sp,8
+ pop bp
+ ret
+
+; Puffertext zentriert: BX=y logisch (Textoberkante), CL=Farbe,
+; DL=Punktgroesse (0 = font_pt, 1 = Titelgroesse). Die Breite wird
+; geschaetzt (ca. 0,55 em je Zeichen, Berkeley-Mischsatz), weil das
+; SDK keine Textbreiten-Abfrage belegt. Erhaelt alle Register.
+draw_text_centered:
+ push bp
+ mov bp,sp
+ push bx                         ; [bp-2] y logisch
+ push cx                         ; [bp-4] Farbe
+ push dx                         ; [bp-6] Punktgroesse
+ cmp byte [bp-6],1
+ je .title_pt
+ cmp byte [bp-6],0
+ jne .pt_ok
+ call font_pt
+ mov [bp-6],ax
+ jmp .pt_ok
+.title_pt:
+ call font_pt
+ mov bx,ax
+ shr ax,1
+ add ax,bx                       ; Titel: 1,5-fache Groesse
+ mov [bp-6],ax
+.pt_ok:
+ xor bx,bx                       ; Zeichen zaehlen
+.count:
+ cmp byte [ST_TBUF+bx],0
+ je .width
+ inc bx
+ jmp .count
+.width:
+ mov ax,bx
+ mul word [bp-6]                 ; Laenge * Punktgroesse
+ mov bx,11
+ mul bx
+ mov bx,20
+ xor dx,dx
+ div bx                          ; AX = geschaetzte Breite (0,55 em/Zeichen)
+ mov bx,[ST_W]
+ sub bx,ax
+ jnc .x_ok
+ xor bx,bx                       ; zu breit: linksbuendig statt negativ
+.x_ok:
+ shr bx,1                        ; x = (W - Breite) / 2
+ push bx
+ mov ax,[bp-2]
+ call map_y
+ mov bx,ax
+ pop ax
+ mov cx,[bp-4]
+ mov dx,[bp-6]
+ call draw_text_screen
+ add sp,6
+ pop bp
+ ret
+
+; Statische Zeile zentriert: SI=Text, BX=y logisch, CL=Farbe, DL=pt.
+text_line_centered:
+ call tbuf_reset
+ call tbuf_str
+ jmp draw_text_centered
 
 ; -------------------------------------------------------------------- Sprites
 ; grect: Rechteck relativ zur Zelle in ST_TMPW3/ST_TMPW4 (logisch).
@@ -2412,245 +2704,115 @@ grect:
  add bx,[ST_TMPW4]
  jmp fill_lrect
 
+; draw_sprite: Rechteckliste im Codesegment zeichnen.
+; SI = Tabelle: Anzahl, dann je Eintrag x,y,Breite,Hoehe,Farbe
+; (relativ zur Zelle in ST_TMPW3/ST_TMPW4). Farbbyte < 16 ist ein
+; Slot der Farbpalette in ST_TMP2-Palette (s. draw_gem), >= 16 ist
+; ein absoluter Palettenindex minus 16. ST_TMP1 = Palettenindex
+; der Stein-Farbe (0..4) fuer die Slots 0=dunkel, 1=Haupt, 2=hell.
+draw_sprite:
+ push bp
+ mov bp,sp
+ push si                         ; [bp-2] Tabellenzeiger
+ xor ax,ax
+ push ax                         ; [bp-4] noch zu zeichnen
+ mov al,[cs:si]
+ mov [bp-4],ax
+ inc word [bp-2]
+.loop:
+ cmp word [bp-4],0
+ je .done
+ dec word [bp-4]
+ mov si,[bp-2]
+ mov al,[cs:si+4]                ; Farbbyte
+ cmp al,16
+ jae .absolute
+ ; Slot ueber Palette der Stein-Farbe aufloesen (3 Byte je Farbe)
+ push si
+ xor ah,ah                       ; AX = Slot 0..2
+ xor bh,bh
+ mov bl,[ST_TMP1]               ; Farbe 0..4 (von draw_gem gesetzt)
+ mov si,bx
+ shl bx,1
+ add bx,si                       ; BX = Farbe*3
+ add bx,ax
+ mov si,bx
+ mov al,[cs:gem_palettes+si]
+ pop si
+ jmp .color
+.absolute:
+ sub al,16
+.color:
+ call set_color                  ; erhaelt alle Register
+ mov si,[bp-2]
+ xor ah,ah
+ mov al,[cs:si]                  ; x
+ xor bh,bh
+ mov bl,[cs:si+1]                ; y
+ xor ch,ch
+ mov cl,[cs:si+2]                ; Breite
+ xor dh,dh
+ mov dl,[cs:si+3]                ; Hoehe
+ add word [bp-2],5
+ call grect
+ jmp .loop
+.done:
+ add sp,4
+ pop bp
+ ret
+
 ; draw_gem: AX=Zellen-x, BX=Zellen-y (logisch), ST_TMP1=Wert,
-; ST_TMP2=Bit0 Kiste, Bit1 Stern. Eigene Formen je Farbe (auch ohne
-; Farbwahrnehmung unterscheidbar): Kreis, Quadrat, Dreieck, Raute, Kreuz.
+; ST_TMP2=Bit0 Kiste, Bit1 Stern. Eigene feine Formen je Farbe
+; (auch ohne Farbwahrnehmung unterscheidbar): Kreis, Quadrat,
+; Dreieck, Raute, Kreuz - jeweils mit dunkler Kontur, Facette
+; und Glanzlicht aus den Tabellen unten.
 draw_gem:
  push bp
  mov bp,sp
- push ax                         ; [bp-2] x
- push bx                         ; [bp-4] y
+ push ax                         ; [bp-2] Wert
+ push bx                         ; [bp-4] Overlays (Bit0 Kiste, Bit1 Stern)
  mov [ST_TMPW3],ax
  mov [ST_TMPW4],bx
  mov al,[ST_TMP1]
+ mov [bp-2],ax
+ mov al,[ST_TMP2]
+ mov [bp-4],ax
+ mov ax,[bp-2]
  cmp al,CROWN
  je .crown
  call color_of
+ mov [ST_TMP1],al                ; Farbe fuer Paletten-Slots
  xor bh,bh
  mov bl,al
- mov al,[cs:gem_colors+bx]
- call set_color
- mov al,[ST_TMP1]
- call color_of
- cmp al,0
- je .circle
- cmp al,1
- je .square
- cmp al,2
- je .triangle
- cmp al,3
- je .diamond
- ; Kreuz (Farbe 4)
- mov ax,9
- mov bx,3
- mov cx,6
- mov dx,18
- call grect
- mov ax,3
- mov bx,9
- mov cx,18
- mov dx,6
- call grect
- jmp .highlight
-.circle:
- mov ax,7
- mov bx,3
- mov cx,10
- mov dx,3
- call grect
- mov ax,4
- mov bx,6
- mov cx,16
- mov dx,12
- call grect
- mov ax,7
- mov bx,18
- mov cx,10
- mov dx,3
- call grect
- jmp .highlight
-.square:
- mov ax,4
- mov bx,4
- mov cx,16
- mov dx,16
- call grect
- jmp .highlight
-.triangle:
- mov ax,10
- mov bx,4
- mov cx,4
- mov dx,4
- call grect
- mov ax,8
- mov bx,8
- mov cx,8
- mov dx,4
- call grect
- mov ax,6
- mov bx,12
- mov cx,12
- mov dx,4
- call grect
- mov ax,4
- mov bx,16
- mov cx,16
- mov dx,4
- call grect
- jmp .highlight
-.diamond:
- mov ax,10
- mov bx,2
- mov cx,4
- mov dx,4
- call grect
- mov ax,6
- mov bx,6
- mov cx,12
- mov dx,4
- call grect
- mov ax,3
- mov bx,10
- mov cx,18
- mov dx,4
- call grect
- mov ax,6
- mov bx,14
- mov cx,12
- mov dx,4
- call grect
- mov ax,10
- mov bx,18
- mov cx,4
- mov dx,4
- call grect
-.highlight:
- mov al,COL_WHITE
- call set_color
- mov ax,7
- mov bx,6
- mov cx,3
- mov dx,3
- call grect
- ; Raketen-Markierung: weisser Pfeil in Wirkrichtung
- cmp byte [ST_TMP1],5
+ shl bx,1
+ mov si,[cs:gem_sprites+bx]
+ call draw_sprite
+ ; Raketen-Markierung: feine Rakete in Wirkrichtung
+ cmp byte [bp-2],5
  jb .overlays
- cmp byte [ST_TMP1],10
+ cmp byte [bp-2],10
  jae .rocket_col
- mov ax,2                        ; Zeilenrakete: Pfeil waagerecht
- mov bx,11
- mov cx,17
- mov dx,3
- call grect
- mov ax,19
- mov bx,9
- mov cx,3
- mov dx,7
- call grect
+ mov si,spr_rocket_row
+ call draw_sprite
  jmp .overlays
 .rocket_col:
- mov ax,11                       ; Spaltenrakete: Pfeil senkrecht
- mov bx,2
- mov cx,3
- mov dx,17
- call grect
- mov ax,9
- mov bx,19
- mov cx,7
- mov dx,3
- call grect
+ mov si,spr_rocket_col
+ call draw_sprite
  jmp .overlays
 .crown:
- mov al,COL_YELLOW
- call set_color
- mov ax,4
- mov bx,7
- mov cx,4
- mov dx,8
- call grect
- mov ax,10
- mov bx,5
- mov cx,4
- mov dx,10
- call grect
- mov ax,16
- mov bx,7
- mov cx,4
- mov dx,8
- call grect
- mov ax,4
- mov bx,14
- mov cx,16
- mov dx,6
- call grect
- mov al,COL_RED
- call set_color
- mov ax,10
- mov bx,16
- mov cx,4
- mov dx,3
- call grect
+ mov byte [ST_TMP1],0
+ mov si,spr_crown
+ call draw_sprite
 .overlays:
- test byte [ST_TMP2],1
+ test byte [bp-4],1
  jz .star
- ; Kiste: brauner Rahmen mit Diagonalen, Stein bleibt sichtbar
- mov al,COL_BROWN
- call set_color
- mov ax,1
- mov bx,1
- mov cx,22
- mov dx,3
- call grect
- mov ax,1
- mov bx,20
- mov cx,22
- mov dx,3
- call grect
- mov ax,1
- mov bx,1
- mov cx,3
- mov dx,22
- call grect
- mov ax,20
- mov bx,1
- mov cx,3
- mov dx,22
- call grect
- mov ax,4
- mov bx,4
- mov cx,4
- mov dx,3
- call grect
- mov ax,16
- mov bx,17
- mov cx,4
- mov dx,3
- call grect
- mov ax,16
- mov bx,4
- mov cx,4
- mov dx,3
- call grect
- mov ax,4
- mov bx,17
- mov cx,4
- mov dx,3
- call grect
+ mov si,spr_crate                ; Kiste: Holzrahmen, Kreuz, Naegel
+ call draw_sprite
 .star:
- test byte [ST_TMP2],2
+ test byte [bp-4],2
  jz .done
- mov al,COL_YELLOW
- call set_color
- mov ax,18
- mov bx,1
- mov cx,2
- mov dx,6
- call grect
- mov ax,16
- mov bx,3
- mov cx,6
- mov dx,2
- call grect
+ mov si,spr_star                 ; Stern oben rechts
+ call draw_sprite
 .done:
  add sp,4
  pop bp
@@ -2680,7 +2842,7 @@ draw_cell:
  mul bx
  add ax,BOARD_Y
  mov [bp-6],ax
- ; Schachbrett-Hintergrund
+ ; Dezentes Schachmuster: Schwarz / dunkles Blau
  mov ax,[bp-2]
  and al,7
  mov [ST_TMP3],al
@@ -2691,7 +2853,7 @@ draw_cell:
  add al,[ST_TMP3]
  and al,1
  jz .bg_dark
- mov al,COL_DGRAY
+ mov al,COL_BLUE
  jmp .bg_set
 .bg_dark:
  mov al,COL_BLACK
@@ -2760,7 +2922,7 @@ draw_cell_frame:
  sub dx,[bp-4]
  sub dx,[bp-4]
  call frame_lrect
- add sp,6
+ add sp,4                ; x schon per pop entfernt
  pop bp
  ret
 
@@ -2769,7 +2931,7 @@ draw_board:
  mov bp,sp
  xor ax,ax
  push ax                         ; [bp-2] Index
- ; Goldrahmen ums Brett
+ ; Goldrahmen ums Brett, doppelt mit Eckstiften
  mov al,COL_YELLOW
  call set_line_color
  mov ax,BOARD_X-3
@@ -2777,11 +2939,35 @@ draw_board:
  mov cx,198
  mov dx,198
  call frame_lrect
+ mov al,COL_BROWN
+ call set_line_color
  mov ax,BOARD_X-5
  mov bx,BOARD_Y-5
  mov cx,202
  mov dx,202
  call frame_lrect
+ mov al,COL_YELLOW
+ call set_color
+ mov ax,BOARD_X-6
+ mov bx,BOARD_Y-6
+ mov cx,4
+ mov dx,4
+ call fill_lrect
+ mov ax,BOARD_X+194
+ mov bx,BOARD_Y-6
+ mov cx,4
+ mov dx,4
+ call fill_lrect
+ mov ax,BOARD_X-6
+ mov bx,BOARD_Y+194
+ mov cx,4
+ mov dx,4
+ call fill_lrect
+ mov ax,BOARD_X+194
+ mov bx,BOARD_Y+194
+ mov cx,4
+ mov dx,4
+ call fill_lrect
 .loop:
  cmp word [bp-2],64
  jae .frames
@@ -2790,6 +2976,37 @@ draw_board:
  inc word [bp-2]
  jmp .loop
 .frames:
+ call draw_frames
+ add sp,2
+ pop bp
+ ret
+
+; Nur die in ST_DIRTY_MASK vorgemerkten Zellen neu zeichnen.
+draw_dirty_cells:
+ push bp
+ mov bp,sp
+ xor ax,ax
+ push ax                         ; [bp-2] Index
+.loop:
+ cmp word [bp-2],64
+ jae .done
+ mov ax,[bp-2]
+ mov si,ST_DIRTY_MASK
+ call bit_test
+ test al,al
+ jz .next
+ mov ax,[bp-2]
+ call draw_cell
+.next:
+ inc word [bp-2]
+ jmp .loop
+.done:
+ add sp,2
+ pop bp
+ ret
+
+; Cursor-, Auswahl- und Tipp-Rahmen (nur im Spielzustand).
+draw_frames:
  cmp byte [ST_STATE],GS_PLAY
  jne .done
  mov al,[ST_CURSOR]
@@ -2809,15 +3026,38 @@ draw_board:
 .hint:
  cmp byte [ST_MSG],3
  jne .done
- mov al,[ST_SWAP_B]
+ cmp byte [ST_HINT_B],255
+ je .done
+ mov al,[ST_HINT_B]
  mov ah,COL_LGREEN
  mov bl,1
  call draw_cell_frame
 .done:
- add sp,2
- pop bp
  ret
 
+; Trefferblitz: gelber Fensterrand, solange ST_FLASH > 0, danach
+; mit Hintergrundfarbe loeschen. Nur der Rand wird neu gezeichnet.
+draw_flash_border:
+ cmp byte [ST_FLASH],0
+ je .erase
+ mov al,COL_YELLOW
+ jmp .frame
+.erase:
+ mov al,COL_BLUE
+.frame:
+ call set_line_color
+ xor ax,ax
+ xor bx,bx
+ mov cx,255
+ mov dx,255
+ call frame_lrect
+ ret
+
+; Kopfzeile: Level/Zuege/Punkte als feste Felder, Zielzeile und
+; Fortschrittsbalken. Berkeley-Systemschrift, Textoberkanten
+; y=2/16 (logisch; GrDrawText-y ist die Oberkante, im DOSBox-Test
+; geprueft), Punktgroesse aus font_pt - kein Ueberlauf bei
+; "Ziel: Rot 3/15" und Co., auch im kleinen Fenster.
 draw_hud:
  mov al,COL_BLACK
  call set_color
@@ -2826,41 +3066,46 @@ draw_hud:
  mov cx,256
  mov dx,34
  call fill_lrect
- mov byte [ST_TCOL],COL_WHITE
- mov ax,4
- mov bx,3
- call text_pos
+ call tbuf_reset
  mov si,str_level
- call text_str
+ call tbuf_str
  xor ah,ah
  mov al,[ST_LEVEL]
- call text_num
- mov ax,62
- mov bx,3
- call text_pos
+ call tbuf_num
+ mov ax,4
+ mov bx,2
+ mov cl,COL_WHITE
+ xor dl,dl
+ call draw_text
+ call tbuf_reset
  mov si,str_zuege
- call text_str
+ call tbuf_str
  xor ah,ah
  mov al,[ST_MOVES]
- call text_num
- mov ax,132
- mov bx,3
- call text_pos
+ call tbuf_num
+ mov ax,92
+ mov bx,2
+ mov cl,COL_WHITE
+ xor dl,dl
+ call draw_text
+ call tbuf_reset
  mov si,str_punkte
- call text_str
+ call tbuf_str
  mov ax,[ST_SCORE]
  cmp ax,9999
- jbe .score_ok1
+ jbe .score_ok
  mov ax,9999
-.score_ok1:
- call text_num
+.score_ok:
+ call tbuf_num
+ mov ax,168
+ mov bx,2
+ mov cl,COL_WHITE
+ xor dl,dl
+ call draw_text
  ; Zielzeile
- mov ax,4
- mov bx,15
- call text_pos
- mov byte [ST_TCOL],COL_YELLOW
+ call tbuf_reset
  mov si,str_ziel
- call text_str
+ call tbuf_str
  cmp byte [ST_GOAL_TYPE],1
  je .goal_crates
  cmp byte [ST_GOAL_TYPE],2
@@ -2869,26 +3114,31 @@ draw_hud:
  mov bl,[ST_GOAL_COL]
  shl bx,1
  mov si,[cs:color_names+bx]
- call text_str
+ call tbuf_str
  jmp .goal_num
 .goal_crates:
  mov si,str_kisten
- call text_str
+ call tbuf_str
  jmp .goal_num
 .goal_stars:
  mov si,str_sterne
- call text_str
+ call tbuf_str
 .goal_num:
  mov al,' '
- call text_char
+ call tbuf_char
  xor ah,ah
  mov al,[ST_GOAL_PROG]
- call text_num
+ call tbuf_num
  mov al,'/'
- call text_char
+ call tbuf_char
  xor ah,ah
  mov al,[ST_GOAL_TGT]
- call text_num
+ call tbuf_num
+ mov ax,4
+ mov bx,16
+ mov cl,COL_YELLOW
+ xor dl,dl
+ call draw_text
  ; Fortschrittsbalken
  mov al,COL_DGRAY
  call set_color
@@ -2920,6 +3170,7 @@ draw_hud:
 .done:
  ret
 
+; Fusszeile: Hilfe oder Meldung, zentriert in Systemschrift.
 draw_bottom:
  mov al,COL_BLACK
  call set_color
@@ -2928,10 +3179,6 @@ draw_bottom:
  mov cx,256
  mov dx,20
  call fill_lrect
- mov byte [ST_TCOL],COL_WHITE
- mov ax,28
- mov bx,241
- call text_pos
  cmp byte [ST_MSG],1
  je .msg_shuffle
  cmp byte [ST_MSG],2
@@ -2939,183 +3186,148 @@ draw_bottom:
  cmp byte [ST_MSG],3
  je .msg_hint
  mov si,str_help_bottom
- call text_str
- ret
+ jmp .line
 .msg_shuffle:
  mov si,str_gemischt
- call text_str
- ret
+ jmp .line
 .msg_invalid:
  mov si,str_ungueltig
- call text_str
- ret
+ jmp .line
 .msg_hint:
  mov si,str_tipp
- call text_str
+.line:
+ mov bx,239                      ; Textoberkante
+ mov cl,COL_WHITE
+ xor dl,dl
+ call text_line_centered
  ret
 
+; Titel/Pause/Sieg/Niederlage: Kasten mit Doppelrahmen, Texte
+; zentriert, Titel in 1,5-facher Punktgroesse (DL=1).
 draw_overlay:
  mov al,COL_BLACK
  call set_color
- mov ax,38
- mov bx,78
- mov cx,180
- mov dx,100
+ mov ax,34
+ mov bx,74
+ mov cx,188
+ mov dx,108
  call fill_lrect
  mov al,COL_YELLOW
  call set_line_color
- mov ax,38
- mov bx,78
- mov cx,180
- mov dx,100
+ mov ax,34
+ mov bx,74
+ mov cx,188
+ mov dx,108
  call frame_lrect
- mov byte [ST_TCOL],COL_WHITE
+ mov al,COL_BROWN
+ call set_line_color
+ mov ax,37
+ mov bx,77
+ mov cx,182
+ mov dx,102
+ call frame_lrect
  cmp byte [ST_STATE],GS_TITLE
  je .title
  cmp byte [ST_STATE],GS_PAUSE
  je .pause
  cmp byte [ST_STATE],GS_WIN
  je .win
- mov ax,66
- mov bx,92
- call text_pos
  mov si,str_over
- call text_str
- mov ax,86
- mov bx,114
- call text_pos
- mov si,str_punkte
- call text_str
- mov ax,[ST_SCORE]
- cmp ax,9999
- jbe .score_ok2
- mov ax,9999
-.score_ok2:
- call text_num
- mov ax,58
- mov bx,140
- call text_pos
+ mov bx,86
+ mov cl,COL_WHITE
+ mov dl,1
+ call text_line_centered
+ call .score_line
  mov si,str_nochmal
- call text_str
+ mov bx,142
+ mov cl,COL_WHITE
+ xor dl,dl
+ call text_line_centered
  ret
 .title:
- mov ax,76
- mov bx,88
- call text_pos
- mov byte [ST_TCOL],COL_YELLOW
  mov si,str_title
- call text_str
- mov byte [ST_TCOL],COL_WHITE
- mov ax,62
- mov bx,108
- call text_pos
+ mov bx,86
+ mov cl,COL_YELLOW
+ mov dl,1
+ call text_line_centered
  mov si,str_help1
- call text_str
- mov ax,54
- mov bx,124
- call text_pos
+ mov bx,112
+ mov cl,COL_WHITE
+ xor dl,dl
+ call text_line_centered
  mov si,str_help2
- call text_str
- mov ax,74
- mov bx,148
- call text_pos
+ mov bx,128
+ mov cl,COL_WHITE
+ xor dl,dl
+ call text_line_centered
  mov si,str_start
- call text_str
+ mov bx,150
+ mov cl,COL_LGREEN
+ xor dl,dl
+ call text_line_centered
  ret
 .pause:
- mov ax,106
- mov bx,88
- call text_pos
  mov si,str_pause
- call text_str
- mov ax,54
- mov bx,108
- call text_pos
+ mov bx,86
+ mov cl,COL_WHITE
+ mov dl,1
+ call text_line_centered
  mov si,str_help2
- call text_str
- mov ax,50
- mov bx,124
- call text_pos
+ mov bx,112
+ mov cl,COL_WHITE
+ xor dl,dl
+ call text_line_centered
  mov si,str_help3
- call text_str
- mov ax,92
- mov bx,148
- call text_pos
+ mov bx,128
+ mov cl,COL_WHITE
+ xor dl,dl
+ call text_line_centered
  mov si,str_weiter_p
- call text_str
+ mov bx,150
+ mov cl,COL_LGREEN
+ xor dl,dl
+ call text_line_centered
  ret
 .win:
  cmp byte [ST_LEVEL],10
  jae .campaign
- mov ax,62
- mov bx,92
- call text_pos
  mov si,str_win
- call text_str
- jmp .win_score
+ mov cl,COL_WHITE
+ jmp .win_title
 .campaign:
- mov ax,66
- mov bx,92
- call text_pos
- mov byte [ST_TCOL],COL_YELLOW
  mov si,str_crown_won
- call text_str
- mov byte [ST_TCOL],COL_WHITE
-.win_score:
- mov ax,86
- mov bx,114
- call text_pos
+ mov cl,COL_YELLOW
+.win_title:
+ mov bx,86
+ mov dl,1
+ call text_line_centered
+ call .score_line
+ mov si,str_weiter
+ mov bx,142
+ mov cl,COL_LGREEN
+ xor dl,dl
+ call text_line_centered
+ ret
+.score_line:
+ call tbuf_reset
  mov si,str_punkte
- call text_str
+ call tbuf_str
  mov ax,[ST_SCORE]
  cmp ax,9999
- jbe .score_ok3
+ jbe .score_ok
  mov ax,9999
-.score_ok3:
- call text_num
- mov ax,66
- mov bx,140
- call text_pos
- mov si,str_weiter
- call text_str
+.score_ok:
+ call tbuf_num
+ mov bx,116
+ mov cl,COL_WHITE
+ xor dl,dl
+ call draw_text_centered
  ret
 
+; Voller Aufbau: nur bei Expose/Resize/Zustandswechsel. Alles
+; andere laeuft ueber die Dirty-Bits in redraw_window.
 draw_all:
- mov di,[ST_GSTATE]
- KCALL 440                       ; GrGetWinBounds -> AX,BX,CX,DX
- sub cx,ax
- sub dx,bx
- cmp cx,200
- jb .fallback_w
- cmp cx,2048
- ja .fallback_w
- mov [ST_W],cx
- jmp .width_ok
-.fallback_w:
- mov word [ST_W],480
-.width_ok:
- cmp dx,240
- jb .fallback_h
- cmp dx,2048
- ja .fallback_h
- mov [ST_H],dx
- jmp .height_ok
-.fallback_h:
- mov word [ST_H],540
-.height_ok:
- mov ax,[ST_W]
- mov cx,300
- xor dx,dx
- div cx
- cmp ax,1
- jae .scale_lo
- mov ax,1
-.scale_lo:
- cmp ax,3
- jbe .scale_hi
- mov ax,3
-.scale_hi:
- mov [ST_TSCALE],al
+ call update_bounds
  ; Koeniglicher Hintergrund
  mov al,COL_BLUE
  call set_color
@@ -3129,18 +3341,15 @@ draw_all:
  call draw_bottom
  cmp byte [ST_FLASH],0
  je .no_flash
- mov al,COL_YELLOW
- call set_line_color
- xor ax,ax
- xor bx,bx
- mov cx,255
- mov dx,255
- call frame_lrect
+ call draw_flash_border
 .no_flash:
  cmp byte [ST_STATE],GS_PLAY
  je .done
  call draw_overlay
 .done:
+ mov byte [ST_DIRTY],0
+ mov si,ST_DIRTY_MASK
+ call mask_clear
  ret
 
 ; ----------------------------------------------------------------------- Daten
@@ -3157,89 +3366,226 @@ levels:
  db 22,0,30,3,6,0
  db 26,1,14,0,14,5
  db 26,2,10,0,8,12
-gem_colors: db COL_LRED,COL_LBLUE,COL_LGREEN,COL_YELLOW,COL_MAGENTA
+; Farbpaletten je Stein-Farbe: dunkel (Kontur/Schatten), Haupt, hell
+; (Facette). Sprite-Tabellen: Anzahl, dann x,y,Breite,Hoehe,Farbe;
+; Farbe < 16 = Paletten-Slot, >= 16 = absoluter Index + 16.
+gem_palettes:
+ db COL_RED,COL_LRED,COL_WHITE       ; rot: Kreis
+ db COL_BLUE,COL_LBLUE,COL_LCYAN     ; blau: Quadrat
+ db COL_GREEN,COL_LGREEN,COL_YELLOW  ; gruen: Dreieck
+ db COL_BROWN,COL_YELLOW,COL_WHITE   ; gelb: Raute
+ db COL_MAGENTA,COL_LMAGENTA,COL_WHITE ; lila: Kreuz
+gem_sprites:
+ dw spr_circle,spr_square,spr_triangle,spr_diamond,spr_cross
+spr_circle: db 15  ; Kreis mit Kontur, Facette, Glanz
+ db 8,2,8,2,0
+ db 5,4,14,2,0
+ db 3,6,18,12,0
+ db 5,18,14,2,0
+ db 8,20,8,2,0
+ db 8,4,8,2,1
+ db 5,6,14,12,1
+ db 8,18,8,2,1
+ db 13,13,5,5,0
+ db 10,18,6,2,0
+ db 6,6,5,3,2
+ db 5,9,3,3,2
+ db 7,6,2,2,31
+ db 16,4,1,3,31
+ db 15,5,3,1,31
+spr_square: db 11  ; Quadrat mit Fase und Innenfacette
+ db 3,3,18,18,0
+ db 4,4,16,16,1
+ db 4,4,16,2,2
+ db 4,4,2,16,2
+ db 4,18,16,2,0
+ db 18,4,2,16,0
+ db 8,8,6,6,2
+ db 10,10,3,3,1
+ db 6,6,2,2,31
+ db 16,5,1,3,31
+ db 15,6,3,1,31
+spr_triangle: db 27  ; Dreieck, feine Stufen, Licht/Schatten
+ db 11,2,2,2,0
+ db 10,4,4,2,0
+ db 9,6,6,2,0
+ db 8,8,8,2,0
+ db 7,10,10,2,0
+ db 6,12,12,2,0
+ db 5,14,14,2,0
+ db 4,16,16,2,0
+ db 3,18,18,3,0
+ db 11,4,2,2,1
+ db 10,6,4,2,1
+ db 9,8,6,2,1
+ db 8,10,8,2,1
+ db 7,12,10,2,1
+ db 6,14,12,2,1
+ db 5,16,14,2,1
+ db 4,18,16,2,1
+ db 10,6,2,2,2
+ db 9,8,2,2,2
+ db 8,10,2,2,2
+ db 7,12,2,2,2
+ db 6,14,2,2,2
+ db 13,10,2,2,0
+ db 14,12,2,2,0
+ db 15,14,2,2,0
+ db 16,16,2,2,0
+ db 11,5,1,2,31
+spr_diamond: db 24  ; Raute mit Facettenlinie
+ db 11,1,2,2,0
+ db 9,3,6,2,0
+ db 7,5,10,2,0
+ db 5,7,14,2,0
+ db 3,9,18,6,0
+ db 5,15,14,2,0
+ db 7,17,10,2,0
+ db 9,19,6,2,0
+ db 11,21,2,2,0
+ db 11,3,2,2,1
+ db 9,5,6,2,1
+ db 7,7,10,2,1
+ db 5,9,14,6,1
+ db 7,15,10,2,1
+ db 9,17,6,2,1
+ db 11,19,2,2,1
+ db 9,5,5,3,2
+ db 6,9,4,3,2
+ db 12,13,5,4,0
+ db 10,17,4,2,0
+ db 5,11,14,1,0
+ db 10,6,2,2,31
+ db 16,4,1,3,31
+ db 15,5,3,1,31
+spr_cross: db 11  ; Kreuz mit hellem Kern
+ db 8,2,8,20,0
+ db 2,8,20,8,0
+ db 9,3,6,18,1
+ db 3,9,18,6,1
+ db 9,3,6,3,2
+ db 3,9,3,6,2
+ db 9,18,6,3,0
+ db 18,9,3,6,0
+ db 9,9,6,6,2
+ db 11,11,2,2,31
+ db 10,5,2,2,31
+spr_crown: db 16  ; Krone: Spitzen, Kugeln, Juwelen
+ db 3,6,4,9,30
+ db 10,3,4,12,30
+ db 17,6,4,9,30
+ db 3,4,4,3,30
+ db 10,1,4,3,30
+ db 17,4,4,3,30
+ db 6,6,1,8,22
+ db 13,3,1,11,22
+ db 20,6,1,8,22
+ db 3,14,18,7,30
+ db 3,19,18,2,22
+ db 3,14,18,1,31
+ db 4,8,1,5,31
+ db 5,15,3,3,26
+ db 10,15,4,3,20
+ db 16,15,3,3,25
+spr_rocket_row: db 12  ; Zeilenrakete: Flamme, Fenster, Spitze
+ db 0,10,3,4,22
+ db 1,11,2,2,30
+ db 4,5,4,4,20
+ db 4,15,4,4,20
+ db 4,8,13,1,16
+ db 4,15,13,1,16
+ db 4,9,13,6,31
+ db 4,9,13,2,23
+ db 12,10,3,4,25
+ db 13,10,1,2,31
+ db 17,7,3,10,20
+ db 20,10,3,4,20
+spr_rocket_col: db 12  ; Spaltenrakete
+ db 10,21,4,3,22
+ db 11,21,2,2,30
+ db 5,16,4,4,20
+ db 15,16,4,4,20
+ db 8,4,1,13,16
+ db 15,4,1,13,16
+ db 9,4,6,13,31
+ db 9,4,2,13,23
+ db 10,9,4,3,25
+ db 10,10,2,1,31
+ db 7,1,10,3,20
+ db 10,0,4,3,20
+spr_crate: db 34  ; Kiste: Holzmaserung, Kreuzbalken, Naegel
+ db 1,1,22,3,22
+ db 1,20,22,3,22
+ db 1,1,3,22,22
+ db 20,1,3,22,22
+ db 1,1,22,1,30
+ db 1,22,22,1,16
+ db 5,2,1,1,16
+ db 11,2,1,1,16
+ db 17,2,1,1,16
+ db 5,21,1,1,16
+ db 11,21,1,1,16
+ db 17,21,1,1,16
+ db 2,6,1,1,16
+ db 2,12,1,1,16
+ db 2,17,1,1,16
+ db 21,6,1,1,16
+ db 21,12,1,1,16
+ db 21,17,1,1,16
+ db 4,4,3,2,22
+ db 6,6,3,2,22
+ db 8,8,2,2,22
+ db 17,4,3,2,22
+ db 15,6,3,2,22
+ db 14,8,2,2,22
+ db 4,18,3,2,22
+ db 6,16,3,2,22
+ db 8,14,2,2,22
+ db 17,18,3,2,22
+ db 15,16,3,2,22
+ db 14,14,2,2,22
+ db 2,2,1,1,23
+ db 21,2,1,1,23
+ db 2,21,1,1,23
+ db 21,21,1,1,23
+spr_star: db 7  ; Stern oben rechts
+ db 19,0,2,9,30
+ db 15,3,10,2,30
+ db 16,1,2,2,30
+ db 22,1,2,2,30
+ db 16,6,2,2,30
+ db 22,6,2,2,30
+ db 19,3,2,2,31
 color_names:
  dw str_rot,str_blau,str_gruen,str_gelb,str_lila
-str_rot:    db "ROT",0
-str_blau:   db "BLAU",0
-str_gruen:  db "GRUEN",0
-str_gelb:   db "GELB",0
-str_lila:   db "LILA",0
-str_level:  db "LEVEL ",0
-str_zuege:  db "ZUEGE ",0
-str_punkte: db "PUNKTE ",0
-str_ziel:   db "ZIEL: ",0
-str_kisten: db "KISTEN",0
-str_sterne: db "STERNE",0
-str_title:  db "KRONENREICH",0
-str_help1:  db "3 GLEICHE IN REIHE",0
-str_help2:  db "KLICK ODER WASD + LEER",0
-str_help3:  db "T = TIPP  R = NEUSTART",0
-str_help_bottom: db "TAUSCHEN: KLICK ODER LEERTASTE",0
-str_start:  db "LEERTASTE START",0
-str_pause:  db "PAUSE",0
-str_weiter_p: db "P WEITER",0
-str_win:    db "LEVEL GESCHAFFT!",0
-str_crown_won: db "KRONE GEWONNEN!",0
-str_weiter: db "LEERTASTE WEITER",0
-str_over:   db "KEINE ZUEGE MEHR",0
-str_nochmal: db "LEERTASTE NOCHMAL",0
-str_gemischt: db "KEIN ZUG - FELD GEMISCHT",0
-str_ungueltig: db "DAS GEHT NICHT",0
-str_tipp:   db "TIPP: GRUENER RAHMEN",0
-str_x2:     db "X2",0
+; Texte in Mischsatz fuer die Berkeley-Systemschrift. Umlaute als
+; GEOS-Zeichensatz-Bytes: ue=9Fh (Zuege/Gruen/gruener).
+str_rot:    db "Rot",0
+str_blau:   db "Blau",0
+str_gruen:  db "Gr",0x9f,"n",0
+str_gelb:   db "Gelb",0
+str_lila:   db "Lila",0
+str_level:  db "Level ",0
+str_zuege:  db "Z",0x9f,"ge ",0
+str_punkte: db "Punkte ",0
+str_ziel:   db "Ziel: ",0
+str_kisten: db "Kisten",0
+str_sterne: db "Sterne",0
+str_title:  db "Kronenreich",0
+str_help1:  db "3 gleiche in Reihe",0
+str_help2:  db "Klick / WASD + Leertaste",0
+str_help3:  db "T = Tipp    R = Neustart",0
+str_help_bottom: db "Tauschen: Klick / Leertaste",0
+str_start:  db "Leertaste: Start",0
+str_pause:  db "Pause",0
+str_weiter_p: db "P: weiter",0
+str_win:    db "Level geschafft!",0
+str_crown_won: db "Krone gewonnen!",0
+str_weiter: db "Leertaste: weiter",0
+str_over:   db "Keine Z",0x9f,"ge mehr",0
+str_nochmal: db "Leertaste: nochmal",0
+str_gemischt: db "Kein Zug - Feld gemischt",0
+str_ungueltig: db "Das geht nicht",0
+str_tipp:   db "Tipp: gr",0x9f,"ner Rahmen",0
 
-; Eigene 5x7-Zeichen (erzeugt mit tools/gen_font.py, hier eingebettet,
-; damit der Build keine zusaetzlichen Include-Pfade braucht)
-; Erzeugt von tools/gen_font.py - eigene 5x7-Zeichen, nicht von Hand aendern.
-; Reihenfolge: A-Z 0-9 Leerzeichen : . - / + ! ( ) < > =
-glyphs:
- db 14,17,17,31,17,17,17 ; A
- db 30,17,17,30,17,17,30 ; B
- db 14,17,16,16,16,17,14 ; C
- db 28,18,17,17,17,18,28 ; D
- db 31,16,16,30,16,16,31 ; E
- db 31,16,16,30,16,16,16 ; F
- db 14,17,16,23,17,17,15 ; G
- db 17,17,17,31,17,17,17 ; H
- db 14,4,4,4,4,4,14 ; I
- db 7,2,2,2,2,18,12 ; J
- db 17,18,20,24,20,18,17 ; K
- db 16,16,16,16,16,16,31 ; L
- db 17,27,21,21,17,17,17 ; M
- db 17,25,21,19,17,17,17 ; N
- db 14,17,17,17,17,17,14 ; O
- db 30,17,17,30,16,16,16 ; P
- db 14,17,17,17,21,18,13 ; Q
- db 30,17,17,30,20,18,17 ; R
- db 15,16,16,14,1,1,30 ; S
- db 31,4,4,4,4,4,4 ; T
- db 17,17,17,17,17,17,14 ; U
- db 17,17,17,17,17,10,4 ; V
- db 17,17,17,21,21,21,10 ; W
- db 17,10,4,4,4,10,17 ; X
- db 17,10,4,4,4,4,4 ; Y
- db 31,1,2,4,8,16,31 ; Z
- db 14,17,19,21,25,17,14 ; 0
- db 4,12,4,4,4,4,14 ; 1
- db 14,17,1,6,8,16,31 ; 2
- db 31,2,4,2,1,17,14 ; 3
- db 2,6,10,18,31,2,2 ; 4
- db 31,16,30,1,1,17,14 ; 5
- db 6,8,16,30,17,17,14 ; 6
- db 31,1,2,4,8,8,8 ; 7
- db 14,17,17,14,17,17,14 ; 8
- db 14,17,17,15,1,2,12 ; 9
- db 0,0,0,0,0,0,0 ; space
- db 0,4,4,0,4,4,0 ; :
- db 0,0,0,0,0,6,6 ; .
- db 0,0,0,14,0,0,0 ; -
- db 1,2,2,4,8,8,16 ; /
- db 0,4,4,14,4,4,0 ; +
- db 4,4,4,4,4,0,4 ; !
- db 2,4,8,8,8,4,2 ; (
- db 8,4,2,2,2,4,8 ; )
- db 2,4,8,16,8,4,2 ; <
- db 8,4,2,1,2,4,8 ; >
- db 0,0,31,0,31,0,0 ; =
 G1_FINISH
