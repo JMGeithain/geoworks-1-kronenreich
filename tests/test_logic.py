@@ -500,6 +500,47 @@ class BoardTests(unittest.TestCase):
         self.assertEqual(color_of(14), 4)
         self.assertIsNone(color_of(CROWN))
 
+    def test_keyboard_debounce_press_release(self):
+        # GeoWorks liefert Druck UND Loslassen als Zeichen: dieselbe
+        # Taste <35 Hundertstel wird nur einmal angenommen, sonst
+        # schaltet P/H die Pause doppelt, Leertaste/Eingabe hebt die
+        # Auswahl gleich wieder auf und der Cursor springt zwei
+        # Felder (GeoWecker-Erfahrung, gleiche Regel).
+        import pathlib
+
+        def accepted(events):
+            last_key, last_cs, out = None, 0, []
+            for key, cs in events:
+                if key == last_key and 0 <= cs - last_cs < 35:
+                    continue
+                last_key, last_cs = key, cs
+                out.append(key)
+            return out
+
+        # P: Druck+Loslassen = einmal Pause an (nicht an+aus)
+        self.assertEqual(accepted([("P", 0), ("P", 12)]), ["P"])
+        # Bewusstes zweites P nach 0,5 s setzt fort
+        self.assertEqual(accepted([("P", 0), ("P", 12), ("P", 62),
+                                   ("P", 74)]), ["P", "P"])
+        # Leertaste: Start ohne Auswahl-Echo, Auswahl bleibt stehen
+        self.assertEqual(accepted([(" ", 0), (" ", 15)]), [" "])
+        # Cursor-Tasten bewegen genau ein Feld je Druck
+        for key in ("W", "A", "S", "D", "I", "J", "K", "L",
+                    "\x90", "\x91", "\x92", "\x93"):
+            self.assertEqual(accepted([(key, 0), (key, 10)]), [key])
+        # H/T/R/Eingabe gleiche Fehlerklasse, gleiche Regel
+        for key in ("H", "T", "R", "\r"):
+            self.assertEqual(accepted([(key, 0), (key, 10)]), [key])
+        # Andere Taste sofort danach geht durch (D nach A)
+        self.assertEqual(accepted([("A", 0), ("D", 5)]), ["A", "D"])
+        # Quelle traegt die Entprellung wirklich (GeoWecker-Muster)
+        src = (pathlib.Path(__file__).resolve().parent.parent
+               / "kronenreich.nasm").read_text()
+        self.assertIn("ST_LASTKEY", src)
+        self.assertIn("ST_LASTKEY_CS", src)
+        self.assertIn("cmp ax,35", src)
+        self.assertIn("now_cs:", src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

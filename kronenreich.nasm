@@ -24,6 +24,13 @@
 ;   - Tastatur-/Mausnachrichten 007Bh/00C3h mit den Parametern spaeterer
 ;     PC/GEOS-Versionen (CX=Zeichen bzw. CX/DX=Position, Pfeile 90h..93h)
 ;   - PC-Lautsprecher-Piepton ueber PIT/Port 61h (USE_SPEAKER_BEEP)
+;   - DOS-Uhr INT 21h AH=2Ch fuer die Tasten-Entprellung (USE_DOS_TIME):
+;     GeoWorks 1.2.8 liefert Druecken UND Loslassen beide als Zeichen,
+;     daher wird dieselbe Taste innerhalb von 35 Hundertsteln nur
+;     einmal angenommen (wie GeoWecker). Ohne Entprellung wuerden
+;     Pause (P/H) sofort wieder ausgehen, Leertaste/Eingabe die
+;     Auswahl gleich wieder aufheben bzw. nach dem Start eine Zelle
+;     auswaehlen und der Cursor zwei Felder weit springen.
 ; Alle Annahmen sind einzeln abschaltbar.
 ;
 ; DGROUP-Belegung: Prozessklasse bei 40h, 18 Byte Kopf plus 6 Byte je
@@ -37,6 +44,7 @@
 %define PROCESS_CLASS   0x40
 %define USE_POLL_LOOP   1
 %define USE_SPEAKER_BEEP 1
+%define USE_DOS_TIME    1       ; DOS-Uhr fuer Tasten-Entprellung
 %define MSG_GAME_TICK   0x0b02
 %define MF_FORCE_QUEUE  0x4000
 %define FONT_BERKELEY   0x0202  ; GeoWorks-Systemschrift Berkeley
@@ -77,7 +85,12 @@
 %define CELL    24
 %define CROWN   15
 
-; Zustand im DGROUP ab 88h
+; Zustand im DGROUP ab 88h. Die sechs Byte 82h..87h zwischen
+; Methodentabelle (Ende 82h) und Zustand sind frei und tragen die
+; Tasten-Entprellung (82h Taste, 84h Zeitpunkt als dd Hundertstel);
+; der uebrige Zustand 88h..0FFh bleibt unveraendert.
+%define ST_LASTKEY  0x82        ; db letzte angenommene Taste (Entprellung)
+%define ST_LASTKEY_CS 0x84      ; dd Zeitpunkt der letzten Taste (Hundertstel)
 %define ST_WIN      0x88        ; dw Fensterhandle, 0 = keins
 %define ST_W        0x8a        ; dw Fensterbreite
 %define ST_H        0x8c        ; dw Fensterhoehe
@@ -167,6 +180,7 @@ app_open:
  call mask_clear
  call reset_game
 .ready:
+ mov byte [ST_LASTKEY],0         ; Entprellung frisch: erste Taste zaehlt
  pop di
  pop si
  pop bp
@@ -2037,11 +2051,50 @@ select_cell:
  ret
 
 ; --------------------------------------------------------------------- Eingabe
-; Annahme: CX=Zeichen (CL), DX=Flags (DL Bit 7 = losgelassen).
+; Annahme spaeterer PC/GEOS-Versionen: CX=Zeichen (CL), DX=Flags
+; (DL Bit 7 = Taste losgelassen).
+; ACHTUNG (Johannes' Test + GeoWecker-Erfahrung): GeoWorks 1.2.8
+; liefert Druck UND Loslassen beide als Zeichen, DL-Bit7 traegt nicht.
+; Ohne Entprellung wirkt jede Taste doppelt: P/H schalten die Pause
+; an und beim Loslassen gleich wieder aus, Leertaste/Eingabe hebt
+; die Auswahl sofort wieder auf (bzw. waehlt nach Titel/Sieg eine
+; Zelle aus), der Cursor springt zwei Felder, T/R laufen zweimal.
+; Daher wie GeoWecker: dieselbe Taste (nach Grossschreibung, Pfeile
+; 90h..93h unveraendert) innerhalb von 35 Hundertsteln nur einmal
+; annehmen. Eine andere Taste geht sofort durch, bewusstes
+; Wiederholen nach mehr als 0,35 s ebenfalls.
 kbd_char:
  test dl,0x80
- jnz .done
+ jnz .done                       ; Loslassen ignorieren, falls markiert
  mov al,cl
+ cmp al,'a'
+ jb .upper
+ cmp al,'z'
+ ja .upper
+ sub al,32
+.upper:
+%if USE_DOS_TIME
+ mov bl,al                       ; Zeichen sichern
+ push bx
+ call now_cs                     ; ST_TMPW3 = jetzt (Hundertstel)
+ pop bx
+ cmp bl,[ST_LASTKEY]
+ jne .key_accept
+ mov ax,[ST_TMPW3]
+ sub ax,[ST_LASTKEY_CS]
+ mov dx,[ST_TMPW3+2]
+ sbb dx,[ST_LASTKEY_CS+2]
+ jnz .key_accept                 ; >655 Hundertstel oder Mitternacht
+ cmp ax,35
+ jb .done                        ; Loslass-Echo derselben Taste
+.key_accept:
+ mov [ST_LASTKEY],bl
+ mov ax,[ST_TMPW3]
+ mov [ST_LASTKEY_CS],ax
+ mov ax,[ST_TMPW3+2]
+ mov [ST_LASTKEY_CS+2],ax
+ mov al,bl
+%endif
  cmp al,0x93                     ; VC_LEFT (wie Schnecke-App)
  je .left
  cmp al,0x92                     ; VC_RIGHT
@@ -2050,12 +2103,6 @@ kbd_char:
  je .up
  cmp al,0x91                     ; VC_DOWN
  je .down
- cmp al,'a'
- jb .upper
- cmp al,'z'
- ja .upper
- sub al,32
-.upper:
  cmp al,'A'
  je .left
  cmp al,'J'
@@ -2066,9 +2113,11 @@ kbd_char:
  je .right
  cmp al,'W'
  je .up
+ cmp al,'I'                      ; IJKL wie dokumentiert: I hoch,
+ je .up                          ; J links, K runter, L rechts
+ cmp al,'S'                      ; (frueher fehlte I, K ging hoch)
+ je .down
  cmp al,'K'
- je .up
- cmp al,'S'
  je .down
  cmp al,' '
  je .action
@@ -2192,6 +2241,53 @@ kbd_char:
  call redraw_window
 .done:
  retf
+
+%if USE_DOS_TIME
+; now_cs: ST_TMPW3 (dd, FCh..FFh) = Hundertstel seit Mitternacht aus
+; der DOS-Uhr (INT 21h AH=2Ch: CH=Std CL=Min DH=Sek DL=Hundertstel),
+; Rechnung wie GeoWeckers compute_now_cs. ST_TMPW3/ST_TMPW4 sind
+; Logik-Scratch und beim Tastendruck frei (Spiel ruht). Erhaelt
+; BX/CX/DX, zerstoert AX.
+now_cs:
+ push bx
+ push cx
+ push dx
+ mov ah,0x2c
+ int 0x21
+ push dx                         ; Sekunde/Hundertstel sichern
+ xor ah,ah
+ mov al,ch                       ; Stunde
+ mov bx,60
+ mul bx                          ; AX = Stunde*60
+ xor ch,ch                       ; CX = Minute
+ add ax,cx
+ mov bx,60
+ mul bx                          ; DX:AX = Sekunden seit Mitternacht
+ mov bx,100
+ push dx
+ mul bx                          ; AX = low*100, DX = Uebertrag
+ mov [ST_TMPW3],ax
+ mov cx,dx
+ pop ax                          ; AX = high
+ mul bx                          ; AX = high*100
+ add ax,cx
+ mov [ST_TMPW3+2],ax
+ pop dx                          ; DH=Sekunde, DL=Hundertstel
+ xor ah,ah
+ mov al,dh
+ mov bx,100
+ mul bx
+ add [ST_TMPW3],ax
+ adc word [ST_TMPW3+2],0
+ xor ah,ah
+ mov al,dl
+ add [ST_TMPW3],ax
+ adc word [ST_TMPW3+2],0
+ pop dx
+ pop cx
+ pop bx
+ ret
+%endif
 
 ; Annahme: CX=x, DX=y der Auswahl in Fensterpixeln.
 start_select:

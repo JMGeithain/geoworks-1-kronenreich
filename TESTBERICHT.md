@@ -165,3 +165,58 @@ ersetzen, GEOS neu starten. Prüfen: Schriftbild und Umlaute,
 Flackern bei Cursorbewegung/Tausch/Kaskaden, Grafikfeinheit,
 kleines und maximiertes Fenster, Pause/Sieg/Niederlage.
 `native_runtime_tested` bleibt `false`, bis der Retest vorliegt.
+
+## Update 17.12.2026 – Tasten-Entprellung, IJKL-Korrektur
+
+Neue Datei: `g1krone.geo`, 13820 Byte, SHA256
+`ea2a9f5e1aeb32c99ff926708fd85f5cbc4991e852baa088f7a4eb7aa2b64791`
+(vorher 13676 Byte, `f71ee13f…`), gebaut mit pcgeos-1-sdk-v2 und
+NASM 3.02, zweimal reproduzierbar, `sdk.pl inspect` ohne
+Warnungen. Änderung nur im Eingabepfad: dieselbe Taste innerhalb
+von 35 Hundertsteln nur einmal (GeoWecker-Muster, DOS-Uhr
+`INT 21h AH=2Ch`, `USE_DOS_TIME`; letzte Taste/Zeitpunkt im freien
+DGROUP-Streifen 82h–87h). Dazu IJKL wie dokumentiert korrigiert
+(I hoch, K runter; früher fehlte I und K ging hoch). Spielablauf,
+Anzeige und Berkeley unverändert.
+
+Host-Tests: 16 Logiktests grün (neu: Entprellungs-Regel Druck+
+Loslassen, bewusstes Wiederholen, andere Taste sofort),
+statischer Check grün (361 Labels, DGROUP 0x82..0xfe).
+
+Basebox-Laufzeittest hier (Testkopie von Johannes' deutschem
+GeoWorks 1.2.8, SVGA 800×600, nur lokale Referenz in
+`~/workspace/kronenreich-test`, Screenshots dort unter `shots/`):
+
+- [x] Icon im GeoManager (ausgewählt: 13.820 Byte), Start per
+      Doppelklick, Titelbildschirm mit Berkeley-Schrift
+- [x] Cursor je genau ein Feld: `D`/Pfeil rechts, `A`/Pfeil links,
+      `W`/Pfeil hoch, `S`/Pfeil runter, `I`/`K`/`J`/`L`
+- [x] Leertaste und Eingabe: Auswahl bleibt stehen, Abwahl erst
+      beim zweiten bewussten Druck nach >0,35 s
+- [x] `T`: Tipp mit grünem Rahmen und Meldung „Tipp: grüner Rahmen“
+- [x] `P` und `H`: Pause-Overlay bleibt an, Weiter erst beim
+      zweiten bewussten Druck
+- [x] `R`: Level neu (Züge 20, Punkte 0)
+- [x] Maus: Start per Klick, Tausch auf Tipp-Zelle
+      (Züge 20→19, Punkte 180, Ziel Rot 3/15), HUD sauber
+- [x] Fenster klein (Startgröße) und maximiert ohne Überlagerung,
+      Schrift skaliert, Wiederherstellen sauber
+- [x] Schließen über Systemmenü und Neustart über GeoManager-Icon
+- [ ] Leertasten-Start vom Titelbild: in Basebox ohne vorherigen
+      Klick ins Fenster nicht auslösbar (Tastaturfokus der
+      Testumgebung; Start per Klick, danach wirken alle Tasten) –
+      bitte auf dem echten System prüfen
+- [ ] Sieg/Niederlage/Kisten/Sterne/Rakete/Krone: hier nicht
+      erneut durchgespielt (unveränderter Spielablauf)
+
+Hinweis: Unter starker Emulator-Last wurde ein Loslass-Echo
+einmal später als 0,35 s verarbeitet und zählte als zweiter Druck
+(Cursor zwei Felder); mit kurzem Tastendruck und Pausen lief die
+Sequenz sauber. Dieselbe Grenze gilt für GeoWecker.
+
+Retest-Hinweise für Johannes: neue `g1krone.geo` in `WORLD`
+ersetzen, GEOS neu starten. Prüfen: `P`/`H` Pause an/aus,
+Leertaste/Eingabe Auswahl, Cursor Pfeile/WASD/IJKL je ein Feld,
+`T` Tipp, `R` Neustart, Leertasten-Start vom Titel und nach
+Sieg/Niederlage. `native_runtime_tested` bleibt `false`, bis der
+Retest vorliegt. Kein GitHub-Upload in diesem Schritt.

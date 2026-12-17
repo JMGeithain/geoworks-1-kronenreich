@@ -89,6 +89,13 @@ und ein Fortschrittsbalken.
 | `R` | Level neu starten |
 | Leertaste | Start, nächstes Level, noch einmal |
 
+Tastatur mit Entprellung gegen Druck+Loslassen, die GeoWorks beide
+als Zeichen liefert – jede Taste wirkt genau einmal (dieselbe Taste
+innerhalb von 0,35 s nur einmal, wie GeoWecker; bewusstes Wiederholen
+danach geht, eine andere Taste sofort). So schaltet `P`/`H` die Pause
+nicht gleich wieder aus, Leertaste/Eingabe hebt die Auswahl nicht
+sofort auf und der Cursor springt nicht zwei Felder.
+
 Das Fenster skaliert: klein spielbar, maximiert mit großen Steinen.
 Ein echtes Vollbild ohne Fensterrahmen gibt der SDK-Adapter nicht her –
 **maximiertes Fenster ist der Vollbild-Modus**.
@@ -102,7 +109,7 @@ Ein echtes Vollbild ohne Fensterrahmen gibt der SDK-Adapter nicht her –
 | `g1krone.geo` | Gebautes Spiel (8908 Byte, Hash siehe oben) |
 | `tools/render_preview.py` | Layout-Simulation (kein GEOS-Screenshot) |
 | `preview-320.png`, `preview-640.png` | Simulierte Anzeige klein/groß |
-| `tests/test_logic.py` | Host-Tests der Spiellogik (15 Tests) |
+| `tests/test_logic.py` | Host-Tests der Spiellogik (16 Tests) |
 | `tests/check_source.py` | Statischer Check: Labels, 8086-Befehle, Ordinale, DGROUP |
 | `TESTBERICHT.md` | Vorlage für den ersten Laufzeittest |
 
@@ -133,7 +140,7 @@ im GeoManager öffnen. Originalinstallation unverändert lassen.
 ## Tests
 
 ```sh
-python3 tests/test_logic.py     # 15 Logiktests
+python3 tests/test_logic.py     # 16 Logiktests
 python3 tests/check_source.py   # statischer Quellcheck
 python3 tools/render_preview.py # Vorschau-Bilder neu erzeugen
 ```
@@ -248,3 +255,47 @@ Aktuelle Datei: `g1krone.geo`, 13676 Byte, SHA256
 Bitte auf dem echten System retesten (siehe `TESTBERICHT.md`);
 `native_runtime_tested` bleibt bis dahin `false`. Kein
 GitHub-Upload in diesem Schritt.
+
+## Update 17.12.2026 – Tasten-Entprellung, IJKL-Korrektur
+
+GeoWorks 1.2.8 liefert Drücken und Loslassen beide als Zeichen.
+Ohne Entprellung wirkte jede Taste doppelt: `P`/`H` schalteten die
+Pause an und gleich wieder aus, Leertaste/Eingabe hob die Auswahl
+sofort auf (bzw. wählte nach Titel/Sieg eine Zelle aus), der Cursor
+sprang zwei Felder, `T`/`R` liefen zweimal. Eingebaut wie in
+GeoWecker: dieselbe Taste (nach Großschreibung, Pfeile 90h–93h
+unverändert) wird innerhalb von 35 Hundertsteln nur einmal
+angenommen; Zeitbasis ist die DOS-Uhr (`INT 21h AH=2Ch`,
+`USE_DOS_TIME`, abschaltbar). Letzte Taste und Zeitpunkt liegen im
+freien DGROUP-Streifen 82h–87h zwischen Methodentabelle und
+Spielzustand; Spielablauf, Anzeige und Berkeley-Schrift sind
+unverändert. Nebenbei Altfehler korrigiert: `I` fehlte und `K` ging
+hoch – jetzt gilt das dokumentierte IJKL (I hoch, J links, K
+runter, L rechts).
+
+Verifikation hier: Host-Tests (16, neu: Entprellungs-Regel) und
+statischer Check grün, SDK-Build zweimal reproduzierbar,
+`sdk.pl inspect` ohne Warnungen. Laufzeittest in Basebox mit einer
+Testkopie von Johannes' deutschem GeoWorks 1.2.8 (SVGA 800×600, nur
+lokale Referenz): Icon im GeoManager, Start per Doppelklick,
+jede dokumentierte Taste genau einmal (Pfeile/WASD/IJKL je ein
+Feld, Leertaste/Eingabe Auswahl und Abwahl erst beim zweiten
+bewussten Druck, `T` Tipp, `P`/`H` Pause bleibt an und setzt erst
+beim zweiten Druck fort, `R` Neustart), Maus-Tausch (Züge 20→19,
+Punkte 180, Ziel 3/15), Fenster klein und maximiert ohne
+Überlagerung, Schließen und Neustart über das Icon. Ehrliche
+Grenzen: Der Leertasten-Start vom Titelbild ließ sich in Basebox
+ohne vorherigen Klick ins Fenster nicht auslösen (Tastaturfokus;
+Start per Klick, danach wirken alle Tasten) – bitte auf dem echten
+System prüfen. Unter starker Emulator-Last kann das
+Loslass-Echo später als 0,35 s verarbeitet werden und dann als
+zweiter Druck zählen; das ist dieselbe Grenze wie bei GeoWecker.
+
+Aktuelle Datei: `g1krone.geo`, 13820 Byte, SHA256
+`ea2a9f5e1aeb32c99ff926708fd85f5cbc4991e852baa088f7a4eb7aa2b64791`
+(vorher 13676 Byte, `f71ee13f…`). Bitte `g1krone.geo` in `WORLD`
+ersetzen, GEOS neu starten und retesten: Pause mit `P`/`H`,
+Auswahl mit Leertaste/Eingabe, Cursor mit Pfeilen/WASD/IJKL,
+Tipp `T`, Neustart `R`, Leertasten-Start vom Titel.
+`native_runtime_tested` bleibt `false`, bis der Retest vorliegt.
+Kein GitHub-Upload in diesem Schritt.

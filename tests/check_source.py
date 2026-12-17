@@ -100,6 +100,11 @@ if re.search(r"^glyphs:", src, re.M):
 for token in ("ST_DIRTY_MASK", "ST_DIRTY", "mark_cell", "DIRTY_CELLS"):
     if token not in src:
         errors.append(f"Dirty-Redraw-Baustein {token} fehlt")
+# Tasten-Entprellung (Druck+Loslassen, wie GeoWecker): letzte Taste
+# plus Zeitpunkt im freien DGROUP-Streifen 82h..87h, 35 Hundertstel.
+for token in ("ST_LASTKEY", "ST_LASTKEY_CS", "cmp ax,35", "now_cs:"):
+    if token not in src:
+        errors.append(f"Entprellungs-Baustein {token} fehlt")
 
 if errors:
     print("\n".join(errors))
